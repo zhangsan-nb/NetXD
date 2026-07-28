@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "NetX",
+    name: "NetXD",
     platforms: [.macOS(.v13)],
     targets: [
         .executableTarget(
-            name: "NetX",
-            path: "Sources/NetX"
+            name: "NetXD",
+            path: "Sources/NetXD"
         )
     ]
 )

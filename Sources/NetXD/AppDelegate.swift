@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let wifiMenuController = WiFiMenuController()
     private let speedMonitor = NetworkSpeedMonitor()
     private let cellularSignalQueue = DispatchQueue(
-        label: "dev.zeyaosiyu.NetX.cellular-signal",
+        label: "dev.zeyaosiyu.NetXD.cellular-signal",
         qos: .utility
     )
     private var cellularSignalTimer: DispatchSourceTimer?
@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.autosaveName = "NetXStatusItem"
+        item.autosaveName = "NetXDStatusItem"
         statusItem = item
         configureMenu()
         render(.offline)

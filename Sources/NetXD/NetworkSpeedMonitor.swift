@@ -5,7 +5,7 @@ final class NetworkSpeedMonitor {
     var onUpdate: ((UInt64, UInt64) -> Void)?
 
     private let queue = DispatchQueue(
-        label: "dev.zeyaosiyu.NetX.network-speed",
+        label: "dev.zeyaosiyu.NetXD.network-speed",
         qos: .utility
     )
     private var timer: DispatchSourceTimer?

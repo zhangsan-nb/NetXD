@@ -5,7 +5,7 @@ import CoreWLAN
 final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
     private let submenu = NSMenu(title: "Wi-Fi")
     private let scanQueue = DispatchQueue(
-        label: "dev.zeyaosiyu.NetX.wifi-scan",
+        label: "dev.zeyaosiyu.NetXD.wifi-scan",
         qos: .userInitiated
     )
     private var networksBySSID: [String: CWNetwork] = [:]

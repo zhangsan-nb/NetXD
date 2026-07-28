@@ -22,7 +22,7 @@ final class DJOneHubManager {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { return }
 
         let logDirectory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/NetX", isDirectory: true)
+            .appendingPathComponent("Library/Logs/NetXD", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: logDirectory,
             withIntermediateDirectories: true

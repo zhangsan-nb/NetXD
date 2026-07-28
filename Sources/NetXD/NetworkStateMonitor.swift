@@ -13,7 +13,7 @@ final class NetworkStateMonitor {
     var onChange: ((ActiveNetwork) -> Void)?
 
     private let pathMonitor = NWPathMonitor()
-    private let queue = DispatchQueue(label: "dev.zeyaosiyu.NetX.network", qos: .utility)
+    private let queue = DispatchQueue(label: "dev.zeyaosiyu.NetXD.network", qos: .utility)
     private var wifiTimer: DispatchSourceTimer?
     private var lastState: ActiveNetwork?
 
@@ -22,7 +22,7 @@ final class NetworkStateMonitor {
     }()
 
     private func cellularInterfaceNames() -> Set<String> {
-        guard let preferences = SCPreferencesCreate(nil, "NetX" as CFString, nil),
+        guard let preferences = SCPreferencesCreate(nil, "NetXD" as CFString, nil),
               let services = SCNetworkServiceCopyAll(preferences) as? [SCNetworkService] else {
             return []
         }
@@ -77,7 +77,7 @@ final class NetworkStateMonitor {
     }
 
     private func primaryInterfaceName() -> String? {
-        guard let store = SCDynamicStoreCreate(nil, "NetX" as CFString, nil, nil),
+        guard let store = SCDynamicStoreCreate(nil, "NetXD" as CFString, nil, nil),
               let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString)
                 as? [String: Any] else {
             return nil

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="NetX"
+APP_NAME="NetXD"
 APP_BUNDLE="$PROJECT_DIR/dist/$APP_NAME.app"
 
 cd "$PROJECT_DIR"
@@ -17,7 +17,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp ".build/release/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 cp "$PROJECT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-cp "$PROJECT_DIR/Resources/NetX.icns" "$APP_BUNDLE/Contents/Resources/NetX.icns"
+cp "$PROJECT_DIR/Resources/NetXD.icns" "$APP_BUNDLE/Contents/Resources/NetXD.icns"
 /usr/bin/ditto --norsrc --noextattr --noqtn --noacl \
     "$PROJECT_DIR/Vendor/DJOneHub" "$APP_BUNDLE/Contents/Resources/DJOneHub"
 chmod 755 \

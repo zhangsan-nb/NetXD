@@ -3,21 +3,21 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>NetX</string>
+    <string>NetXD</string>
     <key>CFBundleDisplayName</key>
-    <string>NetX</string>
+    <string>NetXD</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.zeyaosiyu.netx</string>
+    <string>dev.zeyaosiyu.netxd</string>
     <key>CFBundleVersion</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
-    <string>NetX</string>
+    <string>NetXD</string>
     <key>CFBundleIconFile</key>
-    <string>NetX.icns</string>
+    <string>NetXD.icns</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
