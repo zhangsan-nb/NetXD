@@ -148,4 +148,3 @@ NetXD 源码采用 [MIT License](LICENSE)。
 ## 致谢
 
 - [ZenGeekLabs/DJOneHub](https://github.com/ZenGeekLabs/DJOneHub)
-- Apple AppKit、Network、SystemConfiguration、CoreWLAN 与 SF Symbols
