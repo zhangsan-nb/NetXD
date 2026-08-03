@@ -9,7 +9,12 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
         qos: .userInitiated
     )
     private var networksBySSID: [String: CWNetwork] = [:]
-    private var locationManager: CLLocationManager?
+    private lazy var locationManager: CLLocationManager = {
+        let manager = CLLocationManager()
+        manager.delegate = self
+        return manager
+    }()
+    private var authorizationRequestInFlight = false
 
     func makeMenuItem() -> NSMenuItem {
         let item = NSMenuItem(title: "Wi-Fi", action: nil, keyEquivalent: "")
@@ -20,30 +25,36 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
     }
 
     func refresh() {
-        let manager = locationManager ?? CLLocationManager()
-        manager.delegate = self
-        switch manager.authorizationStatus {
+        guard CLLocationManager.locationServicesEnabled() else {
+            showPermissionRequired(message: "定位服务已关闭，无法列出网络")
+            return
+        }
+
+        switch locationManager.authorizationStatus {
         case .notDetermined:
             showMessage("需要定位权限以列出 Wi-Fi 网络")
-            locationManager = manager
-            manager.requestWhenInUseAuthorization()
+            guard !authorizationRequestInFlight else { return }
+            authorizationRequestInFlight = true
+            locationManager.requestWhenInUseAuthorization()
         case .authorizedWhenInUse, .authorizedAlways:
+            authorizationRequestInFlight = false
             scan()
         case .denied, .restricted:
-            showPermissionRequired()
+            authorizationRequestInFlight = false
+            showPermissionRequired(message: "需要定位权限以列出网络")
         @unknown default:
-            showPermissionRequired()
+            authorizationRequestInFlight = false
+            showPermissionRequired(message: "无法确认定位权限状态")
         }
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        authorizationRequestInFlight = false
         switch manager.authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
             scan()
-            locationManager = nil
         case .denied, .restricted:
-            showPermissionRequired()
-            locationManager = nil
+            showPermissionRequired(message: "需要定位权限以列出网络")
         default:
             break
         }
@@ -70,7 +81,7 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
-                    self?.showMessage("无法扫描 Wi-Fi 网络")
+                    self?.showScanError(error)
                 }
             }
         }
@@ -139,9 +150,9 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    private func showPermissionRequired() {
+    private func showPermissionRequired(message text: String) {
         submenu.removeAllItems()
-        let message = NSMenuItem(title: "需要定位权限以列出网络", action: nil, keyEquivalent: "")
+        let message = NSMenuItem(title: text, action: nil, keyEquivalent: "")
         message.isEnabled = false
         submenu.addItem(message)
         submenu.addItem(.separator())
@@ -155,6 +166,23 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
         submenu.addItem(settings)
     }
 
+    private func showScanError(_ error: Error) {
+        submenu.removeAllItems()
+        let message = NSMenuItem(title: "无法扫描 Wi-Fi 网络", action: nil, keyEquivalent: "")
+        message.isEnabled = false
+        message.toolTip = error.localizedDescription
+        submenu.addItem(message)
+        submenu.addItem(.separator())
+
+        let retry = NSMenuItem(title: "重新扫描", action: #selector(retryScan), keyEquivalent: "")
+        retry.target = self
+        submenu.addItem(retry)
+    }
+
+    @objc private func retryScan() {
+        refresh()
+    }
+
     @objc private func selectNetwork(_ sender: NSMenuItem) {
         guard let ssid = sender.representedObject as? String,
               let network = networksBySSID[ssid],
@@ -163,7 +191,25 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
         }
         if interface.ssid() == ssid { return }
 
+        // Calling associate with a nil password can disconnect the current
+        // network before CoreWLAN reports that credentials are missing. Keep the
+        // existing route alive while the user types credentials for a new SSID.
+        if isSecured(network), !isKnownNetwork(ssid, interface: interface) {
+            requestPassword(for: network, interface: interface)
+            return
+        }
+
         connect(interface: interface, network: network, password: nil, promptOnFailure: isSecured(network))
+    }
+
+    private func isKnownNetwork(_ ssid: String, interface: CWInterface) -> Bool {
+        guard let profiles = interface.configuration()?.networkProfiles else { return false }
+        for case let profile as CWNetworkProfile in profiles {
+            if profile.ssid == ssid {
+                return true
+            }
+        }
+        return false
     }
 
     private func connect(

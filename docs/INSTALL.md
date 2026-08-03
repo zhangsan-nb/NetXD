@@ -28,6 +28,13 @@ open /Applications/NetXD.app
 macOS 要求定位权限才能列出附近 Wi‑Fi 名称。首次打开 NetXD 的 Wi‑Fi 子菜单时
 选择允许。之后可在“系统设置 → 隐私与安全性 → 定位服务”中修改。
 
+从源码反复重新编译会改变临时签名。开发者可以设置
+`NETXD_CODE_SIGN_IDENTITY`，使用自己稳定的代码签名身份构建：
+
+```sh
+NETXD_CODE_SIGN_IDENTITY="Apple Development: Your Name" ./build-app.sh
+```
+
 ## 卸载
 
 退出 NetXD，然后将 `/Applications/NetXD.app` 移到废纸篓。配置与日志位于：

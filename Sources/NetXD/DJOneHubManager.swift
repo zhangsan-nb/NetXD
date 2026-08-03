@@ -3,6 +3,8 @@ import Foundation
 final class DJOneHubManager {
     private var managedProcess: Process?
     private var logHandle: FileHandle?
+    private var wakeWorkItem: DispatchWorkItem?
+    private var shouldRestartAfterWake = false
 
     func startIfNeeded() {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:7575/")!)
@@ -58,6 +60,41 @@ final class DJOneHubManager {
         }
     }
 
+    func prepareForSleep() {
+        wakeWorkItem?.cancel()
+        wakeWorkItem = nil
+        shouldRestartAfterWake = managedProcess?.isRunning == true
+
+        // Release libusb before macOS powers down the USB bus. Keeping the old
+        // handle across sleep can leave it permanently stuck at NO_DEVICE.
+        if shouldRestartAfterWake {
+            stopIfManaged()
+        }
+    }
+
+    func recoverAfterWake(completion: @escaping () -> Void) {
+        wakeWorkItem?.cancel()
+        let restartManagedService = shouldRestartAfterWake
+        shouldRestartAfterWake = false
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if restartManagedService {
+                self.launchBundledService()
+            } else {
+                // An externally started service may still be available. Probe it
+                // first and only launch the bundled copy when the port is free.
+                self.startIfNeeded()
+            }
+            completion()
+        }
+        wakeWorkItem = item
+
+        // Start promptly after wake. Network recovery waits separately for USB,
+        // DHCP and the default route instead of relying on a fixed delay here.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: item)
+    }
+
     func stopIfManaged() {
         guard let process = managedProcess else { return }
         process.terminationHandler = nil
@@ -71,6 +108,7 @@ final class DJOneHubManager {
     }
 
     deinit {
+        wakeWorkItem?.cancel()
         stopIfManaged()
     }
 }

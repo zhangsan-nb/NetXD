@@ -1,5 +1,5 @@
 import AppKit
-import CoreWLAN
+import OSLog
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // 与 macOS 系统菜单栏 Wi-Fi glyph 的视觉边界一致（约 17 pt 宽）。
@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let networkMonitor = NetworkStateMonitor()
     private let hubManager = DJOneHubManager()
     private let client = DJOneHubClient()
+    private let usbResetter = USBDeviceResetter()
     private let wifiMenuController = WiFiMenuController()
     private let speedMonitor = NetworkSpeedMonitor()
     private let cellularSignalQueue = DispatchQueue(
@@ -16,13 +17,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         qos: .utility
     )
     private var cellularSignalTimer: DispatchSourceTimer?
+    private var menuIsOpen = false
+    private var cellularOperatorName: String?
     private var state: ActiveNetwork = .offline
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var cellularWasActiveBeforeSleep = false
+    private var cellularInterfaceBeforeSleep: String?
+    private var wakeRecoveryID: UUID?
+    private let recoveryLogger = Logger(
+        subsystem: "dev.zeyaosiyu.NetXD",
+        category: "WakeRecovery"
+    )
 
     private let networkItem = NSMenuItem(title: "当前网络：检测中…", action: nil, keyEquivalent: "")
-    private let wifiNameItem = NSMenuItem(title: "Wi-Fi：--", action: nil, keyEquivalent: "")
     private let speedItem = NSMenuItem(title: "实时网速：--", action: nil, keyEquivalent: "")
-    private let fourgStatusItem = NSMenuItem(title: "4G 状态：检测中…", action: nil, keyEquivalent: "")
-    private let operatorItem = NSMenuItem(title: "运营商：--", action: nil, keyEquivalent: "")
     private let signalItem = NSMenuItem(title: "蜂窝信号：--", action: nil, keyEquivalent: "")
     private let registrationItem = NSMenuItem(title: "网络状态：--", action: nil, keyEquivalent: "")
     private let modeItem = NSMenuItem(title: "模块模式：--", action: nil, keyEquivalent: "")
@@ -40,17 +48,208 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         networkMonitor.start()
         hubManager.startIfNeeded()
+        observePowerEvents()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         networkMonitor.stop()
         stopCellularSignalTimer()
         speedMonitor.stop()
+        removePowerEventObservers()
         hubManager.stopIfManaged()
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
         }
         statusItem = nil
+    }
+
+    private func observePowerEvents() {
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [
+            center.addObserver(
+                forName: NSWorkspace.willSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.prepareForSleep()
+            },
+            center.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.recoverAfterWake()
+            }
+        ]
+    }
+
+    private func removePowerEventObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.forEach(center.removeObserver)
+        workspaceObservers.removeAll()
+    }
+
+    private func prepareForSleep() {
+        wakeRecoveryID = nil
+        if case .cellular = state {
+            cellularWasActiveBeforeSleep = true
+            cellularInterfaceBeforeSleep = networkMonitor.activeInterfaceName()
+        } else {
+            cellularWasActiveBeforeSleep = false
+            cellularInterfaceBeforeSleep = nil
+        }
+        speedMonitor.stop()
+        stopCellularSignalTimer()
+        hubManager.prepareForSleep()
+    }
+
+    private func recoverAfterWake() {
+        let recoveryID = UUID()
+        wakeRecoveryID = recoveryID
+        recoveryLogger.notice("wake_detected")
+        networkMonitor.refreshAfterWake()
+
+        // Internet recovery is independent of DJOneHub. Inspect the real link
+        // first so a USB re-enumeration can run before DJOneHub claims the device.
+        let shouldRecoverCellular = cellularWasActiveBeforeSleep
+        cellularWasActiveBeforeSleep = false
+        if shouldRecoverCellular {
+            beginCellularRecovery(recoveryID: recoveryID)
+        } else {
+            recoverHubAfterWake(recoveryID: recoveryID, clearsRecovery: true)
+        }
+
+        if case .cellular = state {
+            startCellularSignalTimer()
+        }
+    }
+
+    private func beginCellularRecovery(recoveryID: UUID) {
+        networkMonitor.cellularRecoveryState(
+            preferredInterface: cellularInterfaceBeforeSleep
+        ) { [weak self] recoveryState in
+            guard let self, self.wakeRecoveryID == recoveryID else { return }
+
+            if recoveryState.isRecovered || recoveryState.isActive {
+                self.recoverHubAfterWake(recoveryID: recoveryID, clearsRecovery: false)
+                self.waitForCellularRecovery(
+                    recoveryID: recoveryID,
+                    linkDeadline: .now() + 5,
+                    deadline: .now() + 20,
+                    didReboot: false
+                )
+                return
+            }
+
+            self.recoveryLogger.notice("usb_reenumeration_requested")
+            self.usbResetter.reenumerateDJIModule { [weak self] status in
+                guard let self, self.wakeRecoveryID == recoveryID else { return }
+                let succeeded = status == 0
+                self.recoveryLogger.notice(
+                    "usb_reenumeration_result succeeded=\(succeeded) status=\(status)"
+                )
+                self.recoverHubAfterWake(recoveryID: recoveryID, clearsRecovery: false)
+
+                // A successful re-enumeration follows the clean physical-plug
+                // path, which currently takes about 21 seconds end-to-end.
+                let recoveryWindow = succeeded ? 25.0 : 20.0
+                let fastFailureWindow = succeeded ? recoveryWindow : 5.0
+                self.waitForCellularRecovery(
+                    recoveryID: recoveryID,
+                    linkDeadline: .now() + fastFailureWindow,
+                    deadline: .now() + recoveryWindow,
+                    didReboot: false
+                )
+            }
+        }
+    }
+
+    private func recoverHubAfterWake(recoveryID: UUID, clearsRecovery: Bool) {
+        hubManager.recoverAfterWake { [weak self] in
+            guard let self else { return }
+            self.recoveryLogger.notice("hub_started")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                self?.refreshDJOneHub()
+            }
+
+            if clearsRecovery, self.wakeRecoveryID == recoveryID {
+                self.wakeRecoveryID = nil
+            }
+        }
+    }
+
+    private func waitForCellularRecovery(
+        recoveryID: UUID,
+        linkDeadline: DispatchTime,
+        deadline: DispatchTime,
+        didReboot: Bool
+    ) {
+        guard wakeRecoveryID == recoveryID else { return }
+        networkMonitor.cellularRecoveryState(
+            preferredInterface: cellularInterfaceBeforeSleep
+        ) { [weak self] recoveryState in
+            guard let self, self.wakeRecoveryID == recoveryID else { return }
+            let interfaceName = recoveryState.interfaceName ?? "none"
+            self.recoveryLogger.info(
+                "network_check interface=\(interfaceName, privacy: .public) active=\(recoveryState.isActive) ipv4=\(recoveryState.hasIPv4Address) default_route=\(recoveryState.isDefaultRoute)"
+            )
+
+            if recoveryState.isRecovered {
+                self.recoveryLogger.notice(
+                    "recovery_completed interface=\(interfaceName, privacy: .public) rebooted=\(didReboot)"
+                )
+                self.wakeRecoveryID = nil
+                self.networkMonitor.refreshAfterWake()
+                self.startCellularSignalTimer()
+                return
+            }
+
+            let shouldKeepWaiting = .now() < deadline &&
+                (didReboot || recoveryState.isActive || .now() < linkDeadline)
+            if shouldKeepWaiting {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    self?.waitForCellularRecovery(
+                        recoveryID: recoveryID,
+                        linkDeadline: linkDeadline,
+                        deadline: deadline,
+                        didReboot: didReboot
+                    )
+                }
+                return
+            }
+
+            if didReboot {
+                self.recoveryLogger.error("recovery_timeout after_module_reboot")
+                self.wakeRecoveryID = nil
+                self.networkMonitor.refreshAfterWake()
+                return
+            }
+
+            self.recoveryLogger.notice("module_reboot_requested")
+            self.client.waitUntilAvailable(deadline: .now() + 10) { [weak self] available in
+                guard let self else { return }
+                guard available else {
+                    DispatchQueue.main.async {
+                        guard self.wakeRecoveryID == recoveryID else { return }
+                        self.recoveryLogger.error("recovery_timeout hub_unavailable")
+                        self.wakeRecoveryID = nil
+                    }
+                    return
+                }
+                self.client.rebootModule { [weak self] succeeded in
+                    DispatchQueue.main.async {
+                        guard let self, self.wakeRecoveryID == recoveryID else { return }
+                        self.recoveryLogger.notice("module_reboot_result succeeded=\(succeeded)")
+                        self.waitForCellularRecovery(
+                            recoveryID: recoveryID,
+                            linkDeadline: .now(),
+                            deadline: .now() + 40,
+                            didReboot: true
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private func configureMenu() {
@@ -59,8 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
 
         [
-            networkItem, wifiNameItem, speedItem, fourgStatusItem,
-            operatorItem, signalItem, registrationItem, modeItem, trafficItem
+            networkItem, speedItem, signalItem, registrationItem, modeItem, trafficItem
         ].forEach {
             $0.isEnabled = true
             menu.addItem($0)
@@ -96,13 +294,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        menuIsOpen = true
         updateNetworkMenuItem()
-        updateWiFiItems()
+        updateLiveSpeed()
         refreshDJOneHub()
         wifiMenuController.refresh()
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        menuIsOpen = false
         speedMonitor.stop()
         speedMonitor.onUpdate = nil
     }
@@ -114,8 +314,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshCellularSignal()
         } else {
             stopCellularSignalTimer()
+            cellularOperatorName = nil
         }
         render(newState)
+        if menuIsOpen {
+            updateLiveSpeed()
+        }
     }
 
     private func render(_ state: ActiveNetwork) {
@@ -157,7 +361,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var networkDescription: String {
         switch state {
         case .wifi: return "Wi-Fi"
-        case .cellular: return "DJI 4G"
+        case .cellular:
+            if let cellularOperatorName {
+                return "DJI 4G · \(cellularOperatorName)"
+            }
+            return "DJI 4G"
         case .offline: return "离线"
         }
     }
@@ -166,19 +374,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         networkItem.title = "当前网络：\(networkDescription)"
     }
 
-    private func updateWiFiItems() {
-        guard case .wifi = state,
-              let interface = CWWiFiClient.shared().interface(),
-              let interfaceName = interface.interfaceName else {
-            wifiNameItem.isHidden = true
+    private func updateLiveSpeed() {
+        let hasActiveNetwork: Bool
+        switch state {
+        case .wifi, .cellular:
+            hasActiveNetwork = true
+        case .offline:
+            hasActiveNetwork = false
+        }
+
+        guard hasActiveNetwork,
+              let interfaceName = networkMonitor.activeInterfaceName() else {
             speedItem.isHidden = true
             speedMonitor.stop()
             return
         }
 
-        wifiNameItem.isHidden = false
         speedItem.isHidden = false
-        wifiNameItem.title = "Wi-Fi：\(interface.ssid() ?? "名称不可用")"
         speedItem.title = "实时网速：正在计算…"
 
         speedMonitor.onUpdate = { [weak self] received, transmitted in
@@ -218,10 +430,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func refreshDJOneHub() {
-        fourgStatusItem.isHidden = false
-        fourgStatusItem.isEnabled = false
-        fourgStatusItem.title = "4G 状态：正在检测…"
-        operatorItem.title = "运营商：正在读取…"
+        cellularOperatorName = nil
+        updateNetworkMenuItem()
         signalItem.title = "蜂窝信号：正在读取…"
         registrationItem.title = "网络状态：正在读取…"
         modeItem.title = "模块模式：正在读取…"
@@ -242,14 +452,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func show(_ snapshot: DJOneHubSnapshot) {
         guard snapshot.moduleDetected else {
-            show4GNotDetected("未检测到模块")
+            show4GNotDetected()
             return
         }
 
         set4GDetailsHidden(false)
-        fourgStatusItem.isEnabled = true
-        fourgStatusItem.title = "4G 状态：已检测到模块"
-        operatorItem.title = "运营商：\(snapshot.operatorName)"
+        cellularOperatorName = operatorDisplayName(
+            snapshot.operatorName,
+            networkMode: snapshot.networkMode
+        )
+        updateNetworkMenuItem()
         if let signal = snapshot.signalDBM {
             signalItem.title = "蜂窝信号：\(signal) dBm"
         } else {
@@ -259,27 +471,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modeItem.title = "模块模式：\(modeDescription(snapshot.usbMode, simInserted: snapshot.simInserted))"
 
         if let received = snapshot.receivedBytes, let transmitted = snapshot.transmittedBytes {
-            trafficItem.title = "本次流量：↓\(formatBytes(received))  ↑\(formatBytes(transmitted))"
+            updateTrafficItem(received: received, transmitted: transmitted)
         } else {
+            trafficItem.isHidden = false
             trafficItem.title = "本次流量：--"
         }
     }
 
     private func showDJOneHubOffline() {
-        show4GNotDetected("DJOneHub 未运行")
+        show4GNotDetected()
     }
 
-    private func show4GNotDetected(_ status: String) {
-        fourgStatusItem.isHidden = false
-        fourgStatusItem.isEnabled = false
-        fourgStatusItem.title = "4G 状态：\(status)"
+    private func show4GNotDetected() {
+        cellularOperatorName = nil
+        updateNetworkMenuItem()
         set4GDetailsHidden(true)
     }
 
     private func set4GDetailsHidden(_ hidden: Bool) {
-        [operatorItem, signalItem, registrationItem, modeItem, trafficItem].forEach {
+        [signalItem, registrationItem, modeItem, trafficItem].forEach {
             $0.isHidden = hidden
             $0.isEnabled = true
+        }
+    }
+
+    private func updateTrafficItem(received: Int64, transmitted: Int64) {
+        trafficItem.isHidden = false
+        trafficItem.title =
+            "本次流量：↓\(formatBytes(received))  ↑\(formatBytes(transmitted))"
+    }
+
+    private func operatorDisplayName(_ name: String, networkMode: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              networkMode.uppercased().contains("LTE") else {
+            return trimmed.isEmpty ? "--" : trimmed
+        }
+
+        let key = trimmed
+            .uppercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "_", with: "-")
+        switch key {
+        case "CHN-UNICOM", "CHINAUNICOM", "UNICOM", "CUCC", "46001", "46006", "46009":
+            return "中国联通"
+        case "CHN-CT", "CHINATELECOM", "TELECOM", "CTCC", "46003", "46005", "46011":
+            return "中国电信"
+        case "CHN-CMCC", "CHN-MOBILE", "CHINAMOBILE", "MOBILE", "CMCC",
+             "46000", "46002", "46004", "46007", "46008":
+            return "中国移动"
+        default:
+            return trimmed
         }
     }
 
@@ -295,7 +537,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func formatBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        if bytes == 0 {
+            return "0 KB"
+        }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private func formatRate(_ bytesPerSecond: UInt64) -> String {

@@ -1,4 +1,5 @@
 import CoreWLAN
+import Darwin
 import Foundation
 import Network
 import SystemConfiguration
@@ -7,6 +8,17 @@ enum ActiveNetwork: Equatable {
     case wifi(signal: Double?)
     case cellular(signal: Double?)
     case offline
+}
+
+struct CellularRecoveryState {
+    let interfaceName: String?
+    let isActive: Bool
+    let hasIPv4Address: Bool
+    let isDefaultRoute: Bool
+
+    var isRecovered: Bool {
+        isActive && hasIPv4Address && isDefaultRoute
+    }
 }
 
 final class NetworkStateMonitor {
@@ -57,6 +69,55 @@ final class NetworkStateMonitor {
         queue.async { [weak self] in self?.stopWiFiTimer() }
     }
 
+    func activeInterfaceName() -> String? {
+        primaryInterfaceName()
+    }
+
+    func cellularRecoveryState(
+        preferredInterface: String?,
+        completion: @escaping (CellularRecoveryState) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let primary = self.primaryInterfaceName()
+            var candidates = self.cellularInterfaceNames()
+            if let preferredInterface {
+                candidates.insert(preferredInterface)
+            }
+
+            let states = self.interfaceLinkStates()
+            let selected = candidates.first(where: { name in
+                guard let state = states[name] else { return false }
+                return state.isActive && self.isLinkActive(name) &&
+                    state.hasIPv4Address && primary == name
+            }) ?? candidates.first(where: { states[$0] != nil })
+                ?? preferredInterface
+                ?? candidates.sorted().first
+            let link = selected.flatMap { states[$0] }
+            let isActive = selected.map { self.isLinkActive($0) } == true &&
+                link?.isActive == true
+            let result = CellularRecoveryState(
+                interfaceName: selected,
+                isActive: isActive,
+                hasIPv4Address: link?.hasIPv4Address ?? false,
+                isDefaultRoute: selected != nil && selected == primary
+            )
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
+    func refreshAfterWake() {
+        // USB interfaces, DHCP and the default route don't necessarily return
+        // at the same moment, so perform a few bounded one-shot checks.
+        for delay in [2.0, 10.0, 25.0] {
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.refresh()
+            }
+        }
+    }
+
     private func refresh() {
         let primary = primaryInterfaceName()
         let state: ActiveNetwork
@@ -83,6 +144,46 @@ final class NetworkStateMonitor {
             return nil
         }
         return value[kSCDynamicStorePropNetPrimaryInterface as String] as? String
+    }
+
+    private func isLinkActive(_ interfaceName: String) -> Bool {
+        guard let store = SCDynamicStoreCreate(nil, "NetXD.Link" as CFString, nil, nil),
+              let value = SCDynamicStoreCopyValue(
+                store,
+                "State:/Network/Interface/\(interfaceName)/Link" as CFString
+              ) as? [String: Any] else {
+            return false
+        }
+        return value[kSCPropNetLinkActive as String] as? Bool == true
+    }
+
+    private func interfaceLinkStates() -> [String: (isActive: Bool, hasIPv4Address: Bool)] {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return [:] }
+        defer { freeifaddrs(pointer) }
+
+        var result: [String: (isActive: Bool, hasIPv4Address: Bool)] = [:]
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = current?.pointee {
+            let name = String(cString: entry.ifa_name)
+            let existing = result[name] ?? (false, false)
+            let requiredFlags = UInt32(IFF_UP | IFF_RUNNING)
+            let isActive = existing.isActive || (entry.ifa_flags & requiredFlags) == requiredFlags
+            let hasIPv4 = existing.hasIPv4Address || hasUsableIPv4Address(entry.ifa_addr)
+            result[name] = (isActive, hasIPv4)
+            current = entry.ifa_next
+        }
+        return result
+    }
+
+    private func hasUsableIPv4Address(_ address: UnsafeMutablePointer<sockaddr>?) -> Bool {
+        guard let address, address.pointee.sa_family == UInt8(AF_INET) else { return false }
+        let rawAddress = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+            UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+        }
+        // 0.0.0.0 means DHCP has not completed. A 169.254/16 link-local address
+        // also does not provide the module-assigned network configuration.
+        return rawAddress != 0 && (rawAddress & 0xffff0000) != 0xa9fe0000
     }
 
     private func wifiSignal() -> Double? {
