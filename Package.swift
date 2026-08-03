@@ -7,7 +7,17 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "NetXD",
+            dependencies: ["USBResetSupport"],
             path: "Sources/NetXD"
+        ),
+        .target(
+            name: "USBResetSupport",
+            path: "Sources/USBResetSupport",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreFoundation")
+            ]
         )
     ]
 )

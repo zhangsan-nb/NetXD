@@ -13,6 +13,9 @@ final class NetworkSpeedMonitor {
     private var previous: (received: UInt64, transmitted: UInt64, time: TimeInterval)?
 
     func start(interfaceName: String) {
+        if timer != nil, self.interfaceName == interfaceName {
+            return
+        }
         stop()
         self.interfaceName = interfaceName
         previous = sample(interfaceName: interfaceName).map {

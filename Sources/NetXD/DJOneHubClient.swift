@@ -87,6 +87,29 @@ final class DJOneHubClient {
         }
     }
 
+    func rebootModule(completion: @escaping (Bool) -> Void) {
+        post(path: "/api/network/reboot-module", completion: completion)
+    }
+
+    func waitUntilAvailable(
+        deadline: DispatchTime,
+        completion: @escaping (Bool) -> Void
+    ) {
+        var request = URLRequest(url: baseURL)
+        request.timeoutInterval = 1
+        session.dataTask(with: request) { [weak self] _, response, _ in
+            if (response as? HTTPURLResponse)?.statusCode != nil {
+                completion(true)
+            } else if .now() < deadline {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                    self?.waitUntilAvailable(deadline: deadline, completion: completion)
+                }
+            } else {
+                completion(false)
+            }
+        }.resume()
+    }
+
     private func fetch<T: Decodable>(
         path: String,
         type: T.Type,
@@ -109,6 +132,15 @@ final class DJOneHubClient {
             } catch {
                 completion(.failure(error))
             }
+        }.resume()
+    }
+
+    private func post(path: String, completion: @escaping (Bool) -> Void) {
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        session.dataTask(with: request) { _, response, _ in
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            completion(statusCode.map { 200..<300 ~= $0 } ?? false)
         }.resume()
     }
 
