@@ -2,12 +2,26 @@ import CoreWLAN
 import Darwin
 import Foundation
 import Network
+import Security
 import SystemConfiguration
 
 enum ActiveNetwork: Equatable {
     case wifi(signal: Double?)
-    case cellular(signal: Double?)
+    case cellular
     case offline
+}
+
+enum NetworkRouteTarget: Equatable {
+    case wifi
+    case cellular
+}
+
+enum NetworkRouteSwitchOutcome {
+    case switched(NetworkRouteTarget)
+    case alreadyActive(NetworkRouteTarget)
+    case cancelled
+    case unavailable(String)
+    case failed(String)
 }
 
 struct CellularRecoveryState {
@@ -45,14 +59,28 @@ final class NetworkStateMonitor {
                   let bsdName = SCNetworkInterfaceGetBSDName(interface) as String? else {
                 continue
             }
-            let displayName = (SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?)?.lowercased() ?? ""
-            if displayName.contains("eg25") ||
-                displayName.contains("qdc507") ||
-                displayName.contains("baiwang") {
+            if Self.isCellularInterface(interface) {
                 names.insert(bsdName)
             }
         }
         return names
+    }
+
+    static func isCellularInterface(_ interface: SCNetworkInterface) -> Bool {
+        let displayName = (SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?)?.lowercased() ?? ""
+        return displayName.contains("eg25") ||
+            displayName.contains("qdc507") ||
+            displayName.contains("baiwang")
+    }
+
+    func hasActiveCellularLink() -> Bool {
+        let candidates = cellularInterfaceNames()
+        guard !candidates.isEmpty else { return false }
+        let states = interfaceLinkStates()
+        return candidates.contains { name in
+            guard let link = states[name] else { return false }
+            return link.isActive && isLinkActive(name) && link.hasIPv4Address
+        }
     }
 
     func start() {
@@ -71,6 +99,12 @@ final class NetworkStateMonitor {
 
     func activeInterfaceName() -> String? {
         primaryInterfaceName()
+    }
+
+    func refreshNow() {
+        queue.async { [weak self] in
+            self?.refresh()
+        }
     }
 
     func cellularRecoveryState(
@@ -127,7 +161,7 @@ final class NetworkStateMonitor {
         } else if primary == wifiInterfaceName {
             state = .wifi(signal: wifiSignal())
         } else if let primary, cellularInterfaceNames().contains(primary) {
-            state = .cellular(signal: nil)
+            state = .cellular
         } else {
             // 仅展示本项目关心的 Wi-Fi 与 DJI 4G；其他接口不冒充 4G。
             state = .offline
@@ -226,5 +260,166 @@ final class NetworkStateMonitor {
 
     deinit {
         stop()
+    }
+}
+
+/// Switches macOS default route between Wi-Fi and DJI 4G by reordering
+/// SystemConfiguration network service priority using native macOS authorization (Touch ID / password).
+final class NetworkRouteSwitcher {
+    private let queue = DispatchQueue(label: "dev.zeyaosiyu.NetXD.route-switch", qos: .userInitiated)
+    private var authRef: AuthorizationRef?
+
+    func switchPrimary(
+        to target: NetworkRouteTarget,
+        completion: @escaping (NetworkRouteSwitchOutcome) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let outcome = self.performSwitch(to: target)
+            DispatchQueue.main.async {
+                completion(outcome)
+            }
+        }
+    }
+
+    private func performSwitch(to target: NetworkRouteTarget) -> NetworkRouteSwitchOutcome {
+        let wifiBSD = CWWiFiClient.shared().interface()?.interfaceName
+
+        // If switching to Wi-Fi and radio is powered off, turn it on first (no admin needed).
+        if target == .wifi, let wifiInterface = CWWiFiClient.shared().interface(), !wifiInterface.powerOn() {
+            try? wifiInterface.setPower(true)
+        }
+
+        // Pre-flight read without prompting authorization to check availability & current order.
+        guard let readPrefs = SCPreferencesCreate(nil, "NetXD.SwitchProbe" as CFString, nil),
+              let readSet = SCNetworkSetCopyCurrent(readPrefs),
+              let currentOrder = SCNetworkSetGetServiceOrder(readSet) as? [String] else {
+            return .failed("无法读取系统网络服务顺序")
+        }
+
+        let ids = locateServiceIDs(in: readPrefs, order: currentOrder, wifiBSD: wifiBSD)
+        guard let wifiID = ids.wifi else {
+            return .unavailable("未找到 Wi-Fi 网络服务")
+        }
+        guard let cellularID = ids.cellular else {
+            return .unavailable("未找到 DJI 4G 网络服务")
+        }
+
+        let targetID = (target == .wifi) ? wifiID : cellularID
+        let otherID = (target == .wifi) ? cellularID : wifiID
+
+        guard let targetIdx = currentOrder.firstIndex(of: targetID),
+              let otherIdx = currentOrder.firstIndex(of: otherID) else {
+            return .failed("无法定位网络服务顺序")
+        }
+
+        if targetIdx < otherIdx {
+            return .alreadyActive(target)
+        }
+
+        // Build minimal order update: move target directly ahead of the other service
+        // without disturbing Ethernet, VPN, or other services.
+        var newOrder = currentOrder
+        newOrder.remove(at: targetIdx)
+        let insertIndex = newOrder.firstIndex(of: otherID) ?? 0
+        newOrder.insert(targetID, at: insertIndex)
+
+        // Obtain native macOS SystemConfiguration authorization (supports Touch ID).
+        let authStatus = ensureAuthorization()
+        if authStatus == errAuthorizationCanceled {
+            return .cancelled
+        }
+        guard authStatus == errAuthorizationSuccess, let auth = authRef else {
+            return .failed("系统网络权限授权失败")
+        }
+
+        guard let writePrefs = SCPreferencesCreateWithAuthorization(
+            nil,
+            "NetXD" as CFString,
+            nil,
+            auth
+        ) else {
+            return .failed("无法创建受授权的网络配置会话")
+        }
+
+        guard SCPreferencesLock(writePrefs, true) else {
+            return .failed("系统网络配置正被占用，请稍后重试")
+        }
+        defer { SCPreferencesUnlock(writePrefs) }
+
+        guard let writeSet = SCNetworkSetCopyCurrent(writePrefs) else {
+            return .failed("无法读取当前网络位置")
+        }
+
+        guard SCNetworkSetSetServiceOrder(writeSet, newOrder as CFArray) else {
+            return .failed("更新网络服务顺序失败")
+        }
+
+        guard SCPreferencesCommitChanges(writePrefs) else {
+            return .failed("提交网络配置失败")
+        }
+
+        guard SCPreferencesApplyChanges(writePrefs) else {
+            return .failed("应用网络配置失败")
+        }
+
+        return .switched(target)
+    }
+
+    private func locateServiceIDs(
+        in prefs: SCPreferences,
+        order: [String],
+        wifiBSD: String?
+    ) -> (wifi: String?, cellular: String?) {
+        var wifiID: String?
+        var cellularID: String?
+
+        for serviceID in order {
+            guard let service = SCNetworkServiceCopy(prefs, serviceID as CFString),
+                  let interface = SCNetworkServiceGetInterface(service) else {
+                continue
+            }
+            let bsdName = SCNetworkInterfaceGetBSDName(interface) as String?
+            if wifiID == nil, let wifiBSD, bsdName == wifiBSD {
+                wifiID = serviceID
+            } else if cellularID == nil, NetworkStateMonitor.isCellularInterface(interface) {
+                cellularID = serviceID
+            }
+        }
+        return (wifiID, cellularID)
+    }
+
+    private func ensureAuthorization() -> OSStatus {
+        if authRef == nil {
+            var newRef: AuthorizationRef?
+            let createStatus = AuthorizationCreate(nil, nil, [], &newRef)
+            guard createStatus == errAuthorizationSuccess, let newRef else {
+                return createStatus
+            }
+            authRef = newRef
+        }
+
+        guard let auth = authRef else { return errAuthorizationDenied }
+
+        let rightName = "system.services.systemconfiguration.network"
+        return rightName.withCString { cString in
+            var item = AuthorizationItem(
+                name: cString,
+                valueLength: 0,
+                value: nil,
+                flags: 0
+            )
+            return withUnsafeMutablePointer(to: &item) { itemPtr in
+                var rights = AuthorizationRights(count: 1, items: itemPtr)
+                let flags: AuthorizationFlags = [.interactionAllowed, .extendRights, .preAuthorize]
+                return AuthorizationCopyRights(auth, &rights, nil, flags, nil)
+            }
+        }
+    }
+
+    deinit {
+        if let authRef {
+            AuthorizationFree(authRef, [])
+        }
     }
 }

@@ -2,8 +2,35 @@ import AppKit
 import CoreLocation
 import CoreWLAN
 
+struct WiFiNetworkItem: Identifiable, Equatable {
+    var id: String { ssid }
+    let ssid: String
+    let rssi: Int
+    let signalStrength: Double
+    let isSecured: Bool
+    let isKnown: Bool
+    let bandLabel: String
+    let isCurrent: Bool
+}
+
+enum WiFiAccessState: Equatable {
+    case idle
+    case scanning
+    case ready(networks: [WiFiNetworkItem], currentSSID: String?, currentRSSI: Int?, currentBand: String?)
+    case permissionRequired(message: String)
+    case error(message: String)
+}
+
+enum WiFiConnectionOutcome {
+    case connected(ssid: String)
+    case needsPassword(ssid: String)
+    case failed(ssid: String, message: String)
+}
+
 final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
-    private let submenu = NSMenu(title: "Wi-Fi")
+    var onStateChange: ((WiFiAccessState) -> Void)?
+    var onConnectionOutcome: ((WiFiConnectionOutcome) -> Void)?
+
     private let scanQueue = DispatchQueue(
         label: "dev.zeyaosiyu.NetXD.wifi-scan",
         qos: .userInitiated
@@ -16,23 +43,27 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
     }()
     private var authorizationRequestInFlight = false
 
-    func makeMenuItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "Wi-Fi", action: nil, keyEquivalent: "")
-        item.image = symbol("wifi", signal: 1)
-        item.submenu = submenu
-        showMessage("打开菜单时扫描网络…")
-        return item
+    func currentConnectionSummary() -> (ssid: String?, rssi: Int?, band: String?) {
+        guard let interface = CWWiFiClient.shared().interface(),
+              interface.powerOn() else {
+            return (nil, nil, nil)
+        }
+        let ssid = interface.ssid()
+        let rssiValue = interface.rssiValue()
+        let rssi: Int? = rssiValue < 0 ? rssiValue : nil
+        let band = Self.bandDescription(interface.wlanChannel()?.channelBand)
+        return (ssid, rssi, band)
     }
 
     func refresh() {
         guard CLLocationManager.locationServicesEnabled() else {
-            showPermissionRequired(message: "定位服务已关闭，无法列出网络")
+            publishState(.permissionRequired(message: "定位服务已关闭，无法列出附近 Wi-Fi"))
             return
         }
 
         switch locationManager.authorizationStatus {
         case .notDetermined:
-            showMessage("需要定位权限以列出 Wi-Fi 网络")
+            publishState(.permissionRequired(message: "需要定位权限以列出 Wi-Fi 网络"))
             guard !authorizationRequestInFlight else { return }
             authorizationRequestInFlight = true
             locationManager.requestWhenInUseAuthorization()
@@ -41,10 +72,10 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
             scan()
         case .denied, .restricted:
             authorizationRequestInFlight = false
-            showPermissionRequired(message: "需要定位权限以列出网络")
+            publishState(.permissionRequired(message: "需要定位权限以列出附近 Wi-Fi"))
         @unknown default:
             authorizationRequestInFlight = false
-            showPermissionRequired(message: "无法确认定位权限状态")
+            publishState(.permissionRequired(message: "无法确认定位权限状态"))
         }
     }
 
@@ -54,217 +85,147 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
         case .authorizedWhenInUse, .authorizedAlways:
             scan()
         case .denied, .restricted:
-            showPermissionRequired(message: "需要定位权限以列出网络")
+            publishState(.permissionRequired(message: "需要定位权限以列出附近 Wi-Fi"))
         default:
             break
         }
     }
 
+    func connect(to ssid: String, password: String?) {
+        guard let network = networksBySSID[ssid],
+              let interface = CWWiFiClient.shared().interface() else {
+            publishConnection(.failed(ssid: ssid, message: "未找到该 Wi-Fi 网络，请重新扫描"))
+            return
+        }
+
+        if interface.ssid() == ssid {
+            publishConnection(.connected(ssid: ssid))
+            return
+        }
+
+        let secured = isSecured(network)
+        // Calling associate with a nil password can disconnect the current
+        // network before CoreWLAN reports that credentials are missing. Keep the
+        // existing route alive while the user enters credentials for an unknown SSID.
+        if password == nil, secured, !isKnownNetwork(ssid, interface: interface) {
+            publishConnection(.needsPassword(ssid: ssid))
+            return
+        }
+
+        associate(
+            interface: interface,
+            network: network,
+            ssid: ssid,
+            password: password,
+            promptOnFailure: secured
+        )
+    }
+
+    func openWiFiSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.WiFi-Settings.extension")!
+        NSWorkspace.shared.open(url)
+    }
+
+    func openLocationSettings() {
+        let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"
+        )!
+        NSWorkspace.shared.open(url)
+    }
+
     private func scan() {
-        showMessage("正在扫描网络…")
+        publishState(.scanning)
         scanQueue.async { [weak self] in
             guard let self,
                   let interface = CWWiFiClient.shared().interface() else {
-                DispatchQueue.main.async { [weak self] in self?.showMessage("未找到 Wi-Fi 接口") }
+                self?.publishState(.error(message: "未找到 Wi-Fi 接口"))
                 return
             }
 
             do {
                 let scanned = try interface.scanForNetworks(withSSID: nil)
                 let currentSSID = interface.ssid()
+                let currentRSSIRaw = interface.rssiValue()
+                let currentRSSI: Int? = currentRSSIRaw < 0 ? currentRSSIRaw : nil
+                let currentBand = Self.bandDescription(interface.wlanChannel()?.channelBand)
+
+                let knownSSIDs = self.knownNetworkSSIDs(interface: interface)
                 let strongest = Dictionary(grouping: scanned, by: { $0.ssid ?? "" })
                     .compactMapValues { $0.max(by: { $0.rssiValue < $1.rssiValue }) }
                     .filter { !$0.key.isEmpty }
 
+                let sorted = strongest.sorted {
+                    if $0.key == currentSSID { return true }
+                    if $1.key == currentSSID { return false }
+                    return $0.value.rssiValue > $1.value.rssiValue
+                }
+
+                let items = sorted.map { ssid, network in
+                    WiFiNetworkItem(
+                        ssid: ssid,
+                        rssi: network.rssiValue,
+                        signalStrength: self.normalizedSignal(network.rssiValue),
+                        isSecured: self.isSecured(network),
+                        isKnown: knownSSIDs.contains(ssid),
+                        bandLabel: Self.bandDescription(network.wlanChannel?.channelBand) ?? "Wi-Fi",
+                        isCurrent: ssid == currentSSID
+                    )
+                }
+
                 DispatchQueue.main.async { [weak self] in
-                    self?.showNetworks(strongest, currentSSID: currentSSID)
+                    guard let self else { return }
+                    self.networksBySSID = strongest
+                    self.onStateChange?(.ready(
+                        networks: items,
+                        currentSSID: currentSSID,
+                        currentRSSI: currentRSSI,
+                        currentBand: currentBand
+                    ))
                 }
             } catch {
-                DispatchQueue.main.async { [weak self] in
-                    self?.showScanError(error)
-                }
+                self.publishState(.error(message: "无法扫描 Wi-Fi 网络"))
             }
         }
     }
 
-    private func showNetworks(_ networks: [String: CWNetwork], currentSSID: String?) {
-        networksBySSID = networks
-        submenu.removeAllItems()
-
-        let sorted = networks.sorted {
-            if $0.key == currentSSID { return true }
-            if $1.key == currentSSID { return false }
-            return $0.value.rssiValue > $1.value.rssiValue
-        }
-
-        if sorted.isEmpty {
-            showMessage("未发现 Wi-Fi 网络")
-        } else {
-            for (ssid, network) in sorted {
-                let item = NSMenuItem(
-                    title: ssid,
-                    action: #selector(selectNetwork(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = ssid
-                item.state = ssid == currentSSID ? .on : .off
-                item.image = symbol("wifi", signal: normalizedSignal(network.rssiValue))
-
-                if isSecured(network) {
-                    let title = NSMutableAttributedString(string: "\(ssid)  ")
-                    let lock = NSImage(
-                        systemSymbolName: "lock.fill",
-                        accessibilityDescription: "受密码保护"
-                    )?.withSymbolConfiguration(.init(pointSize: 9, weight: .regular))
-                    if let lock {
-                        lock.isTemplate = true
-                        let attachment = NSTextAttachment()
-                        attachment.image = lock
-                        title.append(NSAttributedString(attachment: attachment))
-                        item.attributedTitle = title
-                    }
-                    item.toolTip = "受密码保护"
-                }
-                submenu.addItem(item)
-            }
-        }
-
-        submenu.addItem(.separator())
-        let settings = NSMenuItem(
-            title: "Wi-Fi 设置…",
-            action: #selector(openWiFiSettings),
-            keyEquivalent: ""
-        )
-        settings.target = self
-        submenu.addItem(settings)
-    }
-
-    private func showMessage(_ text: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.submenu.removeAllItems()
-            let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            self.submenu.addItem(item)
-        }
-    }
-
-    private func showPermissionRequired(message text: String) {
-        submenu.removeAllItems()
-        let message = NSMenuItem(title: text, action: nil, keyEquivalent: "")
-        message.isEnabled = false
-        submenu.addItem(message)
-        submenu.addItem(.separator())
-
-        let settings = NSMenuItem(
-            title: "打开隐私与安全性设置…",
-            action: #selector(openLocationSettings),
-            keyEquivalent: ""
-        )
-        settings.target = self
-        submenu.addItem(settings)
-    }
-
-    private func showScanError(_ error: Error) {
-        submenu.removeAllItems()
-        let message = NSMenuItem(title: "无法扫描 Wi-Fi 网络", action: nil, keyEquivalent: "")
-        message.isEnabled = false
-        message.toolTip = error.localizedDescription
-        submenu.addItem(message)
-        submenu.addItem(.separator())
-
-        let retry = NSMenuItem(title: "重新扫描", action: #selector(retryScan), keyEquivalent: "")
-        retry.target = self
-        submenu.addItem(retry)
-    }
-
-    @objc private func retryScan() {
-        refresh()
-    }
-
-    @objc private func selectNetwork(_ sender: NSMenuItem) {
-        guard let ssid = sender.representedObject as? String,
-              let network = networksBySSID[ssid],
-              let interface = CWWiFiClient.shared().interface() else {
-            return
-        }
-        if interface.ssid() == ssid { return }
-
-        // Calling associate with a nil password can disconnect the current
-        // network before CoreWLAN reports that credentials are missing. Keep the
-        // existing route alive while the user types credentials for a new SSID.
-        if isSecured(network), !isKnownNetwork(ssid, interface: interface) {
-            requestPassword(for: network, interface: interface)
-            return
-        }
-
-        connect(interface: interface, network: network, password: nil, promptOnFailure: isSecured(network))
-    }
-
-    private func isKnownNetwork(_ ssid: String, interface: CWInterface) -> Bool {
-        guard let profiles = interface.configuration()?.networkProfiles else { return false }
-        for case let profile as CWNetworkProfile in profiles {
-            if profile.ssid == ssid {
-                return true
-            }
-        }
-        return false
-    }
-
-    private func connect(
+    private func associate(
         interface: CWInterface,
         network: CWNetwork,
+        ssid: String,
         password: String?,
         promptOnFailure: Bool
     ) {
         scanQueue.async { [weak self] in
             do {
                 try interface.associate(to: network, password: password)
-            } catch {
-                guard promptOnFailure, password == nil else {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.showConnectionError(network.ssid ?? "--")
-                    }
-                    return
+                self?.publishConnection(.connected(ssid: ssid))
+                // Refresh scanned state after switching so currentSSID & signal stay accurate.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    self?.scan()
                 }
-                DispatchQueue.main.async { [weak self] in
-                    self?.requestPassword(for: network, interface: interface)
+            } catch {
+                if promptOnFailure, password == nil {
+                    self?.publishConnection(.needsPassword(ssid: ssid))
+                } else {
+                    self?.publishConnection(.failed(ssid: ssid, message: "密码错误或无法加入“\(ssid)”"))
                 }
             }
         }
     }
 
-    private func requestPassword(for network: CWNetwork, interface: CWInterface) {
-        let alert = NSAlert()
-        alert.messageText = "输入“\(network.ssid ?? "Wi-Fi")”的密码"
-        alert.informativeText = "此网络需要密码才能加入。"
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "加入")
-        alert.addButton(withTitle: "取消")
-
-        let passwordField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        passwordField.placeholderString = "密码"
-        alert.accessoryView = passwordField
-
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        connect(
-            interface: interface,
-            network: network,
-            password: passwordField.stringValue,
-            promptOnFailure: false
-        )
+    private func knownNetworkSSIDs(interface: CWInterface) -> Set<String> {
+        guard let profiles = interface.configuration()?.networkProfiles else { return [] }
+        var result = Set<String>()
+        for case let profile as CWNetworkProfile in profiles {
+            if let ssid = profile.ssid, !ssid.isEmpty {
+                result.insert(ssid)
+            }
+        }
+        return result
     }
 
-    private func showConnectionError(_ ssid: String) {
-        let alert = NSAlert()
-        alert.messageText = "无法加入“\(ssid)”"
-        alert.informativeText = "请检查密码或网络状态后重试。"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "好")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+    private func isKnownNetwork(_ ssid: String, interface: CWInterface) -> Bool {
+        knownNetworkSSIDs(interface: interface).contains(ssid)
     }
 
     private func isSecured(_ network: CWNetwork) -> Bool {
@@ -275,25 +236,26 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
         min(1, max(0, Double(rssi + 90) / 45))
     }
 
-    private func symbol(_ name: String, signal: Double) -> NSImage? {
-        let image = NSImage(
-            systemSymbolName: name,
-            variableValue: signal,
-            accessibilityDescription: "Wi-Fi 信号"
-        )
-        image?.isTemplate = true
-        return image?.withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
+    private static func bandDescription(_ band: CWChannelBand?) -> String? {
+        guard let band else { return nil }
+        switch band {
+        case .band2GHz: return "2.4 GHz"
+        case .band5GHz: return "5 GHz"
+        case .band6GHz: return "6 GHz"
+        case .bandUnknown: return nil
+        @unknown default: return nil
+        }
     }
 
-    @objc private func openWiFiSettings() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.WiFi-Settings.extension")!
-        NSWorkspace.shared.open(url)
+    private func publishState(_ state: WiFiAccessState) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onStateChange?(state)
+        }
     }
 
-    @objc private func openLocationSettings() {
-        let url = URL(
-            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"
-        )!
-        NSWorkspace.shared.open(url)
+    private func publishConnection(_ outcome: WiFiConnectionOutcome) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onConnectionOutcome?(outcome)
+        }
     }
 }

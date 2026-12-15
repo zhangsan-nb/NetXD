@@ -12,6 +12,145 @@ struct DJOneHubSnapshot {
     let transmittedBytes: Int64?
 }
 
+struct SMSMessage: Decodable, Identifiable, Equatable {
+    let id: String
+    let sender: String
+    let content: String
+    let timestamp: String
+    let code: String?
+    let parsedDate: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case sender
+        case content
+        case timestamp
+        case code
+    }
+
+    init(id: String, sender: String, content: String, timestamp: String, code: String?) {
+        self.id = id
+        self.sender = sender
+        self.content = content
+        self.timestamp = timestamp
+        self.code = code
+        self.parsedDate = Self.parseDate(timestamp)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawSender = (try? container.decodeIfPresent(String.self, forKey: .sender))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = (rawSender?.isEmpty == false) ? rawSender! : "未知号码"
+        let content = (try? container.decodeIfPresent(String.self, forKey: .content)) ?? ""
+        let timestamp = (try? container.decodeIfPresent(String.self, forKey: .timestamp)) ?? ""
+        let rawCode = (try? container.decodeIfPresent(String.self, forKey: .code))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = (rawCode?.isEmpty == false) ? rawCode : nil
+
+        let decodedID: String
+        if let stringID = try? container.decodeIfPresent(String.self, forKey: .id), !stringID.isEmpty {
+            decodedID = stringID
+        } else if let intID = try? container.decodeIfPresent(Int64.self, forKey: .id) {
+            decodedID = String(intID)
+        } else {
+            decodedID = "\(timestamp)|\(sender)|\(content)"
+        }
+
+        self.id = decodedID
+        self.sender = sender
+        self.content = content
+        self.timestamp = timestamp
+        self.code = code
+        self.parsedDate = Self.parseDate(timestamp)
+    }
+
+    var formattedTime: String {
+        guard let date = parsedDate else {
+            return timestamp.isEmpty ? "--" : timestamp
+        }
+        let now = Date()
+        let delta = now.timeIntervalSince(date)
+        if delta >= -5 && delta < 60 {
+            return "刚刚"
+        }
+        if delta >= 60 && delta < 3600 {
+            return "\(Int(delta / 60)) 分钟前"
+        }
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) {
+            return "今天 \(Self.clockFormatter.string(from: date))"
+        }
+        if calendar.isDateInYesterday(date) {
+            return "昨天 \(Self.clockFormatter.string(from: date))"
+        }
+        return Self.dateTimeFormatter.string(from: date)
+    }
+
+    private static let isoWithFraction: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let dateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    private static func parseDate(_ value: String) -> Date? {
+        guard !value.isEmpty else { return nil }
+        if let d = isoWithFraction.date(from: value) { return d }
+        if let d = isoBasic.date(from: value) { return d }
+        return nil
+    }
+}
+
+struct SMSStatus: Decodable, Equatable {
+    let count: Int
+    let polling: Bool
+    let pollIntervalSeconds: Int
+    let autoCleanupME: Bool
+    let lastPoll: String?
+    let lastPollError: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case count
+        case polling
+        case pollIntervalSeconds = "poll_interval_s"
+        case autoCleanupME = "auto_cleanup_me"
+        case lastPoll = "last_poll"
+        case lastPollError = "last_poll_error"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.count = (try? container.decodeIfPresent(Int.self, forKey: .count)) ?? 0
+        self.polling = (try? container.decodeIfPresent(Bool.self, forKey: .polling)) ?? false
+        self.pollIntervalSeconds = (try? container.decodeIfPresent(Int.self, forKey: .pollIntervalSeconds)) ?? 8
+        self.autoCleanupME = (try? container.decodeIfPresent(Bool.self, forKey: .autoCleanupME)) ?? false
+        self.lastPoll = try? container.decodeIfPresent(String.self, forKey: .lastPoll)
+        let err = try? container.decodeIfPresent(String.self, forKey: .lastPollError)
+        self.lastPollError = (err?.isEmpty == false) ? err : nil
+    }
+}
+
+struct SMSSnapshot: Equatable {
+    let messages: [SMSMessage]
+    let status: SMSStatus?
+}
+
 final class DJOneHubClient {
     private struct Status: Decodable {
         let operatorName: String?
@@ -85,6 +224,42 @@ final class DJOneHubClient {
         fetch(path: "/api/status", type: Status.self) { result in
             completion((try? result.get())?.signalDBM)
         }
+    }
+
+    func fetchSMS(completion: @escaping (Result<SMSSnapshot, Error>) -> Void) {
+        let group = DispatchGroup()
+        var messagesResult: Result<[SMSMessage], Error>?
+        var statusResult: Result<SMSStatus, Error>?
+
+        group.enter()
+        fetch(path: "/api/sms", type: [SMSMessage].self) { result in
+            messagesResult = result
+            group.leave()
+        }
+
+        group.enter()
+        fetch(path: "/api/sms/status", type: SMSStatus.self) { result in
+            statusResult = result
+            group.leave()
+        }
+
+        group.notify(queue: .global(qos: .userInitiated)) {
+            switch messagesResult {
+            case .success(let messages):
+                completion(.success(SMSSnapshot(
+                    messages: messages,
+                    status: try? statusResult?.get()
+                )))
+            case .failure(let error):
+                completion(.failure(error))
+            case .none:
+                completion(.failure(URLError(.unknown)))
+            }
+        }
+    }
+
+    func refreshSMS(completion: @escaping (Bool) -> Void) {
+        post(path: "/api/sms/refresh", completion: completion)
     }
 
     func rebootModule(completion: @escaping (Bool) -> Void) {
