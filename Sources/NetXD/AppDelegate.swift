@@ -9,19 +9,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
+    private var popoverTeardownWorkItem: DispatchWorkItem?
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
 
     private let networkMonitor = NetworkStateMonitor()
     private let routeSwitcher = NetworkRouteSwitcher()
-    private let hubManager = DJOneHubManager()
-    private let client = DJOneHubClient()
+    private let modemService = NativeModemService()
     private let usbResetter = USBDeviceResetter()
     private let wifiMenuController = WiFiMenuController()
     private let speedMonitor = NetworkSpeedMonitor()
 
     private static let duoKey = "duoIndicatorEnabled"
     private static let appearanceKey = "panelAppearance"
+    private static let phoneByICCIDKey = "simPhoneNumberByICCID"
+    private static let popoverIdleReleaseDelay: TimeInterval = 15
 
     private var duoEnabled = UserDefaults.standard.bool(forKey: duoKey)
     private var panelAppearance: PanelAppearance = {
@@ -29,22 +31,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return PanelAppearance(rawValue: raw) ?? .system
     }()
 
-    private lazy var panelVM: PanelViewModel = PanelViewModel(
-        duoEnabled: duoEnabled,
-        appearance: panelAppearance
-    )
+    private lazy var panelVM: PanelViewModel = {
+        let vm = PanelViewModel(duoEnabled: duoEnabled, appearance: panelAppearance)
+        wireViewModel(vm)
+        return vm
+    }()
+    private var hasCreatedViewModel = false
 
     private let chargingArc = ChargingArcView()
     private var batteryObserver: MacBatteryObserver?
     private var battery: MacBattery?
 
-    // DJI reception and the default route can change independently.
+    // Event-driven hardware & power state
+    private var usbModemPresent = false
+    private var displayAsleep = false
+    private var networkSnapshot: NetworkSnapshot = .offline
+    private var state: ActiveNetwork { networkSnapshot.activeNetwork }
+
+    // Quantized cellular strength for status bar (0...4 dots) to avoid jitter redraws.
     private var cellularStrength: Double?
+    private var cellularLitDots: Int?
     private var cellularSignalTimer: DispatchSourceTimer?
     private var smsPollTimer: DispatchSourceTimer?
     private var panelIsOpen = false
     private var cellularOperatorName: String?
-    private var state: ActiveNetwork = .offline
+
     private var workspaceObservers: [NSObjectProtocol] = []
     private var cellularWasActiveBeforeSleep = false
     private var cellularInterfaceBeforeSleep: String?
@@ -64,16 +75,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         statusItem = item
 
-        configurePopover()
-        configureViewModel()
+        // Popover stays lightweight at launch (NSHostingController is lazily created on first open).
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        applyPopoverAppearance(panelAppearance)
+
         configureWiFiCallbacks()
         applyStyle()
 
-        networkMonitor.onChange = { [weak self] state in
-            self?.setState(state)
+        modemService.onDevicePresenceChange = { [weak self] present in
+            Task { @MainActor [weak self] in
+                self?.handleUSBModemPresenceChange(present)
+            }
+        }
+        modemService.startHotplugMonitoring()
+
+        networkMonitor.onSnapshotChange = { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                self?.applyNetworkSnapshot(snapshot)
+            }
         }
         networkMonitor.start()
-        hubManager.startIfNeeded()
         observePowerEvents()
     }
 
@@ -82,32 +105,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelPopoverTeardown()
         removeEventMonitors()
+        modemService.stopHotplugMonitoring()
         networkMonitor.stop()
         batteryObserver = nil
         stopCellularSignalTimer()
         stopSMSPollTimer()
         speedMonitor.stop()
         removePowerEventObservers()
-        hubManager.stopIfManaged()
+        modemService.prepareForSleep()
+        popover.contentViewController = nil
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
         }
         statusItem = nil
     }
 
-    // MARK: - Popover Setup & Lifecycle
+    // MARK: - Popover Lazy Lifecycle & Memory Release
 
-    private func configurePopover() {
+    private func ensurePopoverContentLoaded() {
+        cancelPopoverTeardown()
+        if popover.contentViewController != nil { return }
+        hasCreatedViewModel = true
         let hostingController = NSHostingController(rootView: MagpiePanelView(vm: panelVM))
         if #available(macOS 13.0, *) {
             hostingController.sizingOptions = [.preferredContentSize]
         }
         popover.contentViewController = hostingController
-        popover.behavior = .transient
-        popover.animates = true
-        popover.delegate = self
-        applyPopoverAppearance(panelAppearance)
+    }
+
+    private func schedulePopoverTeardown() {
+        cancelPopoverTeardown()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.panelIsOpen, !self.popover.isShown else { return }
+                self.popover.contentViewController = nil
+            }
+        }
+        popoverTeardownWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.popoverIdleReleaseDelay,
+            execute: work
+        )
+    }
+
+    private func cancelPopoverTeardown() {
+        popoverTeardownWorkItem?.cancel()
+        popoverTeardownWorkItem = nil
     }
 
     private func applyPopoverAppearance(_ appearance: PanelAppearance) {
@@ -121,65 +166,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func configureViewModel() {
-        panelVM.onRefreshAll = { [weak self] in
+    private func wireViewModel(_ vm: PanelViewModel) {
+        vm.onRefreshAll = { [weak self] in
             self?.refreshAllFromUser()
         }
-        panelVM.onSwitchRoute = { [weak self] target in
+        vm.onSwitchRoute = { [weak self] target in
             self?.switchNetworkRoute(to: target)
         }
-        panelVM.onSelectWiFi = { [weak self] ssid, password in
+        vm.onSelectWiFi = { [weak self] ssid, password in
             self?.wifiMenuController.connect(to: ssid, password: password)
         }
-        panelVM.onRescanWiFi = { [weak self] in
+        vm.onRescanWiFi = { [weak self] in
             self?.wifiMenuController.refresh()
         }
-        panelVM.onOpenWiFiSettings = { [weak self] in
+        vm.onOpenWiFiSettings = { [weak self] in
             self?.closePopover()
             self?.wifiMenuController.openWiFiSettings()
         }
-        panelVM.onOpenLocationSettings = { [weak self] in
+        vm.onOpenLocationSettings = { [weak self] in
             self?.closePopover()
             self?.wifiMenuController.openLocationSettings()
         }
-        panelVM.onOpenDJOneHub = { [weak self] in
-            self?.closePopover()
-            self?.openDJOneHub()
-        }
-        panelVM.onOpenLog = { [weak self] in
-            self?.closePopover()
-            self?.openDJOneHubLog()
-        }
-        panelVM.onRebootModule = { [weak self] in
+        vm.onRebootModule = { [weak self] in
             self?.rebootModuleFromUser()
         }
-        panelVM.onSetDuoEnabled = { [weak self] enabled in
+        vm.onSwitchToECM = { [weak self] in
+            self?.switchModuleToECMFromUser()
+        }
+        vm.onSetDuoEnabled = { [weak self] enabled in
             self?.setDuoEnabled(enabled)
         }
-        panelVM.onSetAppearance = { [weak self] appearance in
+        vm.onSetAppearance = { [weak self] appearance in
             self?.setAppearance(appearance)
         }
-        panelVM.onFetchSMS = { [weak self] in
-            self?.fetchSMS(showLoading: false)
+        vm.onFetchSMS = { [weak self] in
+            self?.fetchSMS(showLoading: false, userTriggered: false)
         }
-        panelVM.onPullSMS = { [weak self] in
+        vm.onPullSMS = { [weak self] in
             self?.pullSMSFromModule()
         }
-        panelVM.onTabChanged = { [weak self] tab in
+        vm.onSendSMS = { [weak self] recipient, body in
+            self?.sendSMSFromUser(to: recipient, body: body)
+        }
+        vm.onSaveCustomPhoneNumber = { [weak self] number in
+            self?.saveCustomPhoneNumber(number)
+        }
+        vm.onTabChanged = { [weak self] tab in
             self?.handleTabChanged(tab)
         }
-        panelVM.onQuit = { [weak self] in
+        vm.onQuit = { [weak self] in
             self?.quit()
         }
     }
 
     private func configureWiFiCallbacks() {
         wifiMenuController.onStateChange = { [weak self] wifiState in
-            guard let self else { return }
+            guard let self, self.hasCreatedViewModel else { return }
             self.panelVM.wifiState = wifiState
         }
         wifiMenuController.onConnectionOutcome = { [weak self] outcome in
-            guard let self else { return }
+            guard let self, self.hasCreatedViewModel else { return }
             self.panelVM.connectingSSID = nil
             switch outcome {
             case .connected(let ssid):
@@ -214,8 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func openPopover() {
         guard let button = statusItem?.button else { return }
-        // Sync lightweight current Wi-Fi info immediately before scan returns.
-        syncCurrentWiFiSummaryIfIdle()
+        ensurePopoverContentLoaded()
         applyPopoverAppearance(panelAppearance)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
@@ -228,14 +273,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverWillShow(_ notification: Notification) {
+        cancelPopoverTeardown()
         panelIsOpen = true
-        panelVM.activeNetwork = state
-        panelVM.activeInterface = networkMonitor.activeInterfaceName()
-        panelVM.hasCellularLink = networkMonitor.hasActiveCellularLink()
+
+        // 1. Sync cached network snapshot immediately (<0.1ms, zero main-thread I/O)
+        panelVM.activeNetwork = networkSnapshot.activeNetwork
+        panelVM.activeInterface = networkSnapshot.primaryInterface
+        panelVM.hasCellularLink = networkSnapshot.hasActiveCellularLink
+
+        // 2. Read current Wi-Fi SSID/RSSI/band with ZERO radio channel scan (<1ms)
+        wifiMenuController.refreshCurrentConnectionOnly()
+
+        // 3. Populate cached SMS count immediately (<0.1ms, zero AT commands on Network tab)
+        modemService.cachedSMSSnapshot { [weak self] cached in
+            Task { @MainActor [weak self] in
+                guard let self, self.panelIsOpen else { return }
+                self.panelVM.applySMSSnapshot(cached)
+            }
+        }
+
+        // 4. Start live speed monitor (only on Network tab)
         updateLiveSpeed()
-        refreshDJOneHub(userTriggered: false)
-        wifiMenuController.refresh()
-        fetchSMS(showLoading: panelVM.smsMessages.isEmpty)
+
+        // 5. Query modem status only if USB module is physically present (uses static session cache)
+        if usbModemPresent {
+            refreshModemStatus(userTriggered: false)
+        } else {
+            clearModemViewState(errorMessage: nil)
+        }
+
+        // 6. Query live SMS over AT only when user is on the SMS tab
+        if panelVM.activeTab == .sms && usbModemPresent {
+            fetchSMS(showLoading: panelVM.smsMessages.isEmpty, userTriggered: false)
+        }
         updateSMSPollingTimer()
     }
 
@@ -245,7 +315,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         speedMonitor.stop()
         speedMonitor.onUpdate = nil
         stopSMSPollTimer()
-        panelVM.resetTransientUIOnClose()
+        if hasCreatedViewModel {
+            panelVM.resetTransientUIOnClose()
+        }
+        schedulePopoverTeardown()
     }
 
     private func installEventMonitors() {
@@ -265,6 +338,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.panelVM.passwordTargetSSID = nil
                     self.panelVM.passwordInput = ""
                     self.panelVM.passwordError = nil
+                    return nil
+                }
+                if self.panelVM.isEditingPhoneNumber {
+                    self.panelVM.isEditingPhoneNumber = false
+                    return nil
+                }
+                if self.panelVM.isSMSSearchOpen {
+                    self.panelVM.isSMSSearchOpen = false
+                    self.panelVM.smsSearchText = ""
+                    return nil
+                }
+                if self.panelVM.isComposerOpen {
+                    self.panelVM.isComposerOpen = false
+                    self.panelVM.composeError = nil
                     return nil
                 }
                 if self.panelVM.isWiFiPickerOpen {
@@ -293,29 +380,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func syncCurrentWiFiSummaryIfIdle() {
-        if case .idle = panelVM.wifiState {
-            let summary = wifiMenuController.currentConnectionSummary()
-            if summary.ssid != nil {
-                panelVM.wifiState = .ready(
-                    networks: [],
-                    currentSSID: summary.ssid,
-                    currentRSSI: summary.rssi,
-                    currentBand: summary.band
-                )
-            }
-        }
-    }
-
     private func handleTabChanged(_ tab: PanelTab) {
-        if tab == .sms {
-            fetchSMS(showLoading: panelVM.smsMessages.isEmpty)
+        if tab == .sms && usbModemPresent {
+            fetchSMS(showLoading: panelVM.smsMessages.isEmpty, userTriggered: false)
         }
         updateLiveSpeed()
         updateSMSPollingTimer()
     }
 
-    // MARK: - Power / Sleep / Wake Recovery (Unchanged)
+    // MARK: - USB Hot-Plug & Power / Display Sleep Events
+
+    private func handleUSBModemPresenceChange(_ present: Bool) {
+        guard usbModemPresent != present else { return }
+        usbModemPresent = present
+
+        if !present {
+            stopCellularSignalTimer()
+            cellularOperatorName = nil
+            cellularStrength = nil
+            cellularLitDots = nil
+            render()
+            if panelIsOpen {
+                clearModemViewState(errorMessage: nil)
+            }
+            networkMonitor.refreshNow(reloadInterfaces: true)
+            updateSMSPollingTimer()
+        } else {
+            networkMonitor.refreshNow(reloadInterfaces: true)
+            updateSignalMonitoring()
+            if panelIsOpen {
+                refreshModemStatus(userTriggered: false)
+                if panelVM.activeTab == .sms {
+                    fetchSMS(showLoading: false, userTriggered: false)
+                }
+                updateSMSPollingTimer()
+            }
+        }
+    }
 
     private func observePowerEvents() {
         let center = NSWorkspace.shared.notificationCenter
@@ -337,6 +438,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 Task { @MainActor [weak self] in
                     self?.recoverAfterWake()
                 }
+            },
+            center.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleDisplaySleep()
+                }
+            },
+            center.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleDisplayWake()
+                }
             }
         ]
     }
@@ -347,11 +466,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         workspaceObservers.removeAll()
     }
 
+    private func handleDisplaySleep() {
+        displayAsleep = true
+        networkMonitor.setDisplayAsleep(true)
+        stopCellularSignalTimer()
+        stopSMSPollTimer()
+        speedMonitor.stop()
+    }
+
+    private func handleDisplayWake() {
+        displayAsleep = false
+        networkMonitor.setDisplayAsleep(false)
+        refreshBattery()
+        updateSignalMonitoring()
+        if panelIsOpen {
+            updateLiveSpeed()
+            updateSMSPollingTimer()
+        }
+    }
+
     private func prepareForSleep() {
         wakeRecoveryID = nil
         if case .cellular = state {
             cellularWasActiveBeforeSleep = true
-            cellularInterfaceBeforeSleep = networkMonitor.activeInterfaceName()
+            cellularInterfaceBeforeSleep = networkSnapshot.primaryInterface
         } else {
             cellularWasActiveBeforeSleep = false
             cellularInterfaceBeforeSleep = nil
@@ -360,23 +498,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         stopCellularSignalTimer()
         stopSMSPollTimer()
         if duoEnabled { render() }
-        hubManager.prepareForSleep()
+        modemService.prepareForSleep()
     }
 
     private func recoverAfterWake() {
+        displayAsleep = false
+        networkMonitor.setDisplayAsleep(false)
         let recoveryID = UUID()
         wakeRecoveryID = recoveryID
         recoveryLogger.notice("wake_detected")
         networkMonitor.refreshAfterWake()
 
-        // Internet recovery is independent of DJOneHub. Inspect the real link
-        // first so a USB re-enumeration can run before DJOneHub claims the device.
         let shouldRecoverCellular = cellularWasActiveBeforeSleep
         cellularWasActiveBeforeSleep = false
         if shouldRecoverCellular {
             beginCellularRecovery(recoveryID: recoveryID)
         } else {
-            recoverHubAfterWake(recoveryID: recoveryID, clearsRecovery: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self else { return }
+                if self.usbModemPresent && self.panelIsOpen {
+                    self.refreshModemStatus(userTriggered: false)
+                }
+                if self.wakeRecoveryID == recoveryID {
+                    self.wakeRecoveryID = nil
+                }
+            }
         }
 
         refreshBattery()
@@ -391,7 +537,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard let self, self.wakeRecoveryID == recoveryID else { return }
 
                 if recoveryState.isRecovered || recoveryState.isActive {
-                    self.recoverHubAfterWake(recoveryID: recoveryID, clearsRecovery: false)
                     self.waitForCellularRecovery(
                         recoveryID: recoveryID,
                         linkDeadline: .now() + 5,
@@ -409,10 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         self.recoveryLogger.notice(
                             "usb_reenumeration_result succeeded=\(succeeded) status=\(status)"
                         )
-                        self.recoverHubAfterWake(recoveryID: recoveryID, clearsRecovery: false)
 
-                        // A successful re-enumeration follows the clean physical-plug
-                        // path, which currently takes about 21 seconds end-to-end.
                         let recoveryWindow = succeeded ? 25.0 : 20.0
                         let fastFailureWindow = succeeded ? recoveryWindow : 5.0
                         self.waitForCellularRecovery(
@@ -422,22 +564,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             didReboot: false
                         )
                     }
-                }
-            }
-        }
-    }
-
-    private func recoverHubAfterWake(recoveryID: UUID, clearsRecovery: Bool) {
-        hubManager.recoverAfterWake { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.recoveryLogger.notice("hub_started")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    self?.refreshDJOneHub(userTriggered: false)
-                }
-
-                if clearsRecovery, self.wakeRecoveryID == recoveryID {
-                    self.wakeRecoveryID = nil
                 }
             }
         }
@@ -467,6 +593,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.wakeRecoveryID = nil
                     self.networkMonitor.refreshAfterWake()
                     self.updateSignalMonitoring()
+                    if self.panelIsOpen {
+                        self.refreshModemStatus(userTriggered: false)
+                    }
                     return
                 }
 
@@ -492,15 +621,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
 
                 self.recoveryLogger.notice("module_reboot_requested")
-                self.client.waitUntilAvailable(deadline: .now() + 10) { [weak self] available in
+                self.modemService.waitUntilAvailable(deadline: .now() + 10) { [weak self] available in
                     Task { @MainActor [weak self] in
                         guard let self, self.wakeRecoveryID == recoveryID else { return }
                         guard available else {
-                            self.recoveryLogger.error("recovery_timeout hub_unavailable")
+                            self.recoveryLogger.error("recovery_timeout modem_unavailable")
                             self.wakeRecoveryID = nil
                             return
                         }
-                        self.client.rebootModule { [weak self] succeeded in
+                        self.modemService.rebootModule { [weak self] succeeded in
                             Task { @MainActor [weak self] in
                                 guard let self, self.wakeRecoveryID == recoveryID else { return }
                                 self.recoveryLogger.notice("module_reboot_result succeeded=\(succeeded)")
@@ -523,14 +652,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func setDuoEnabled(_ enabled: Bool) {
         guard duoEnabled != enabled else { return }
         duoEnabled = enabled
-        panelVM.duoEnabled = enabled
+        if hasCreatedViewModel { panelVM.duoEnabled = enabled }
         UserDefaults.standard.set(duoEnabled, forKey: Self.duoKey)
         applyStyle()
     }
 
     private func setAppearance(_ appearance: PanelAppearance) {
         panelAppearance = appearance
-        panelVM.appearance = appearance
+        if hasCreatedViewModel { panelVM.appearance = appearance }
         UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey)
         applyPopoverAppearance(appearance)
     }
@@ -554,16 +683,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         render()
     }
 
-    private func setState(_ newState: ActiveNetwork) {
-        state = newState
-        if state != .cellular { cellularOperatorName = nil }
-        panelVM.activeNetwork = newState
-        panelVM.activeInterface = networkMonitor.activeInterfaceName()
-        panelVM.hasCellularLink = networkMonitor.hasActiveCellularLink()
-        updateSignalMonitoring()
-        render()
+    private func applyNetworkSnapshot(_ snapshot: NetworkSnapshot) {
+        let oldState = networkSnapshot.activeNetwork
+        networkSnapshot = snapshot
+        if snapshot.activeNetwork != .cellular {
+            cellularOperatorName = nil
+        }
+
         if panelIsOpen {
+            panelVM.activeNetwork = snapshot.activeNetwork
+            panelVM.activeInterface = snapshot.primaryInterface
+            panelVM.hasCellularLink = snapshot.hasActiveCellularLink
             updateLiveSpeed()
+        }
+
+        if oldState != snapshot.activeNetwork {
+            updateSignalMonitoring()
+            render()
         }
     }
 
@@ -581,14 +717,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 case .switched(let switchedTarget):
                     let label = (switchedTarget == .wifi) ? "Wi-Fi" : "DJI 4G (LTE)"
                     self.panelVM.showToast("已切换到 \(label)")
-                    self.networkMonitor.refreshNow()
+                    self.networkMonitor.refreshNow(reloadInterfaces: true)
                     for delay in [0.5, 1.5] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                            self?.networkMonitor.refreshNow()
+                            self?.networkMonitor.refreshNow(reloadInterfaces: false)
                         }
                     }
                 case .alreadyActive(let activeTarget):
-                    self.networkMonitor.refreshNow()
+                    self.networkMonitor.refreshNow(reloadInterfaces: false)
                     if activeTarget == .wifi {
                         self.panelVM.isWiFiPickerOpen = true
                         self.wifiMenuController.refresh()
@@ -614,7 +750,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             description = indicator.description(networkName: networkDescription)
             button.title = ""
             button.imagePosition = .imageOnly
-            // The status window can still have zero height during launch.
             let height = button.window?.frame.height ?? 0
             let initialHeight = max(NSStatusBar.system.thickness, button.window?.screen?.safeAreaInsets.top ?? 0)
             button.image = indicator.image(menuBarHeight: height > 0 ? height : initialHeight)
@@ -674,9 +809,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: - Live Speed & Signal Monitoring
 
     private func updateLiveSpeed() {
-        let shouldSample = panelIsOpen && panelVM.activeTab == .network && panelVM.isOnline
+        let shouldSample = panelIsOpen && !displayAsleep && panelVM.activeTab == .network && panelVM.isOnline
         guard shouldSample,
-              let interfaceName = networkMonitor.activeInterfaceName() else {
+              let interfaceName = networkSnapshot.primaryInterface else {
             speedMonitor.stop()
             speedMonitor.onUpdate = nil
             return
@@ -689,7 +824,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         speedMonitor.onUpdate = { [weak self] received, transmitted in
             Task { @MainActor [weak self] in
-                self?.panelVM.updateSpeed(
+                guard let self, self.panelIsOpen else { return }
+                self.panelVM.updateSpeed(
                     receivedBytesPerSec: received,
                     transmittedBytesPerSec: transmitted
                 )
@@ -699,13 +835,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updateSignalMonitoring() {
-        guard duoEnabled || state == .cellular else {
+        // Zero wakeups when USB modem is unplugged or display is asleep!
+        guard usbModemPresent, !displayAsleep, (duoEnabled || state == .cellular) else {
             stopCellularSignalTimer()
             return
         }
         guard cellularSignalTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: 10, leeway: .seconds(2))
+        timer.schedule(deadline: .now(), repeating: 15, leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
                 self?.refreshCellularSignal()
@@ -719,18 +856,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         cellularSignalTimer?.setEventHandler {}
         cellularSignalTimer?.cancel()
         cellularSignalTimer = nil
-        cellularStrength = nil
     }
 
     private func refreshCellularSignal() {
+        guard usbModemPresent, !displayAsleep else {
+            stopCellularSignalTimer()
+            return
+        }
         if duoEnabled && batteryObserver == nil { refreshBattery() }
-        client.fetchCellularSignal { [weak self] dbm in
+        modemService.fetchCellularSignal { [weak self] dbm in
             Task { @MainActor [weak self] in
                 guard let self, self.cellularSignalTimer != nil else { return }
                 let strength = Self.strength(from: dbm)
                 guard self.duoEnabled || strength != nil else { return }
-                guard strength != self.cellularStrength else { return }
-                self.cellularStrength = strength
+                let quantizedDots = Self.quantizedDots(from: strength)
+                // Only redraw status bar NSImage when discrete dot count actually changes!
+                guard quantizedDots != self.cellularLitDots else { return }
+                self.cellularLitDots = quantizedDots
+                self.cellularStrength = quantizedDots.map { Double($0) / 4.0 }
                 self.render()
             }
         }
@@ -741,48 +884,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return min(1, max(0, Double(dbm + 110) / 50))
     }
 
-    private static func signalDotCount(from dbm: Int?) -> Int {
-        guard let strength = strength(from: dbm) else { return 0 }
-        return Int((min(1, max(0, strength)) * 4).rounded(.up))
+    private static func quantizedDots(from strength: Double?) -> Int? {
+        strength.map { Int((min(1, max(0, $0)) * 4).rounded(.up)) }
     }
 
-    // MARK: - DJOneHub & SMS Fetching
+    private static func signalDotCount(from dbm: Int?) -> Int {
+        quantizedDots(from: strength(from: dbm)) ?? 0
+    }
+
+    // MARK: - Native Modem Status & SMS
 
     private func refreshAllFromUser() {
-        refreshDJOneHub(userTriggered: true)
-        wifiMenuController.refresh()
-        fetchSMS(showLoading: false)
+        networkMonitor.refreshNow(reloadInterfaces: true)
+        refreshModemStatus(userTriggered: true)
+        if panelVM.isWiFiPickerOpen {
+            wifiMenuController.refresh()
+        } else {
+            wifiMenuController.refreshCurrentConnectionOnly()
+        }
+        if panelVM.activeTab == .sms {
+            fetchSMS(showLoading: false, userTriggered: true)
+        }
     }
 
-    private func refreshDJOneHub(userTriggered: Bool) {
-        if userTriggered {
+    private func refreshModemStatus(userTriggered: Bool) {
+        if userTriggered && panelIsOpen {
             panelVM.isRefreshing = true
         }
-
-        client.fetchSnapshot { [weak self] result in
+        let cellularIfaces = networkSnapshot.cellularInterfaces
+        modemService.fetchSnapshot(
+            cellularInterfaces: cellularIfaces,
+            forceFullRefresh: userTriggered
+        ) { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.panelVM.isRefreshing = false
-                switch result {
-                case .failure:
-                    self.showDJOneHubOffline()
-                    if userTriggered {
-                        self.panelVM.showToast("DJOneHub 未连接", isWarning: true)
-                    }
-                case .success(let snapshot):
-                    self.show(snapshot)
-                    if userTriggered {
+                if self.hasCreatedViewModel {
+                    self.panelVM.isRefreshing = false
+                }
+                self.applyModemSnapshot(snapshot)
+                if userTriggered && self.panelIsOpen {
+                    if snapshot.moduleDetected {
                         self.panelVM.showToast("已刷新网络与模块状态")
+                    } else {
+                        self.panelVM.showToast(snapshot.errorMessage ?? "未检测到 4G 模块", isWarning: true)
                     }
                 }
             }
         }
     }
 
-    private func show(_ snapshot: DJOneHubSnapshot) {
-        panelVM.hubOnline = true
+    private func applyModemSnapshot(_ snapshot: ModemSnapshot) {
         guard snapshot.moduleDetected else {
-            show4GNotDetected(hubOnline: true)
+            cellularOperatorName = nil
+            if duoEnabled {
+                cellularStrength = nil
+                cellularLitDots = nil
+            }
+            render()
+            if panelIsOpen {
+                clearModemViewState(errorMessage: snapshot.errorMessage)
+            }
             return
         }
 
@@ -790,19 +951,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             snapshot.operatorName,
             networkMode: snapshot.networkMode
         )
+        let newDots = Self.quantizedDots(from: Self.strength(from: snapshot.signalDBM))
+        let iconChanged = (cellularOperatorName != opName) || (duoEnabled && cellularLitDots != newDots)
         cellularOperatorName = opName
         if duoEnabled {
-            cellularStrength = Self.strength(from: snapshot.signalDBM)
+            cellularLitDots = newDots
+            cellularStrength = newDots.map { Double($0) / 4.0 }
         }
-        render()
+        if iconChanged {
+            render()
+        }
+
+        guard panelIsOpen else { return }
 
         panelVM.moduleDetected = true
+        panelVM.modemErrorText = nil
         panelVM.operatorDisplay = opName
         panelVM.networkMode = snapshot.networkMode
         panelVM.registration = snapshot.registration
         panelVM.signalDBM = snapshot.signalDBM
         panelVM.signalDots = Self.signalDotCount(from: snapshot.signalDBM)
         panelVM.simInserted = snapshot.simInserted
+        panelVM.currentICCID = snapshot.iccid
+        panelVM.phoneNumber = snapshot.phoneNumber ?? savedPhoneNumber(for: snapshot.iccid)
+        panelVM.usbMode = snapshot.usbMode
         panelVM.usbModeDescription = modeDescription(snapshot.usbMode, simInserted: snapshot.simInserted)
 
         if let received = snapshot.receivedBytes, let transmitted = snapshot.transmittedBytes {
@@ -814,17 +986,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func showDJOneHubOffline() {
-        show4GNotDetected(hubOnline: false)
-    }
-
-    private func show4GNotDetected(hubOnline: Bool) {
-        cellularOperatorName = nil
-        if duoEnabled { cellularStrength = nil }
-        render()
-
-        panelVM.hubOnline = hubOnline
+    private func clearModemViewState(errorMessage: String?) {
+        guard hasCreatedViewModel else { return }
         panelVM.moduleDetected = false
+        panelVM.modemErrorText = errorMessage
         panelVM.isLTEDrawerExpanded = false
         panelVM.operatorDisplay = "--"
         panelVM.networkMode = "--"
@@ -832,26 +997,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panelVM.signalDBM = nil
         panelVM.signalDots = 0
         panelVM.simInserted = false
+        panelVM.currentICCID = nil
+        panelVM.phoneNumber = nil
+        panelVM.usbMode = nil
         panelVM.usbModeDescription = "--"
         panelVM.sessionRxText = "--"
         panelVM.sessionTxText = "--"
     }
 
-    private func fetchSMS(showLoading: Bool) {
-        if showLoading {
+    private func fetchSMS(showLoading: Bool, userTriggered: Bool) {
+        if showLoading && panelIsOpen {
             panelVM.isLoadingSMS = true
         }
-        client.fetchSMS { [weak self] result in
+        modemService.fetchSMS(userTriggered: userTriggered) { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.panelIsOpen else { return }
                 self.panelVM.isLoadingSMS = false
-                switch result {
-                case .success(let snapshot):
-                    self.panelVM.hubOnline = true
-                    self.panelVM.applySMSSnapshot(snapshot)
-                case .failure(let error):
-                    self.panelVM.smsErrorText = error.localizedDescription
-                }
+                self.panelVM.applySMSSnapshot(snapshot)
             }
         }
     }
@@ -859,31 +1021,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func pullSMSFromModule() {
         guard !panelVM.isPullingSMS else { return }
         panelVM.isPullingSMS = true
-        client.refreshSMS { [weak self] succeeded in
+        modemService.fetchSMS(userTriggered: true) { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.panelVM.isPullingSMS = false
-                self.fetchSMS(showLoading: false)
-                if succeeded {
-                    self.panelVM.showToast("已拉取最新短信")
+                self.panelVM.applySMSSnapshot(snapshot)
+                if let err = snapshot.status?.lastPollError, !err.isEmpty {
+                    self.panelVM.showToast(err, isWarning: true)
                 } else {
-                    self.panelVM.showToast("当前无法从模块拉取短信", isWarning: true)
+                    self.panelVM.showToast("已拉取最新短信")
                 }
             }
         }
     }
 
+    private func sendSMSFromUser(to recipient: String, body: String) {
+        guard !panelVM.isSendingSMS else { return }
+        let trimmedRecipient = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRecipient.isEmpty else {
+            panelVM.composeError = "请输入收件人号码"
+            return
+        }
+        guard !trimmedBody.isEmpty else {
+            panelVM.composeError = "请输入短信内容"
+            return
+        }
+
+        panelVM.composeError = nil
+        panelVM.isSendingSMS = true
+        modemService.sendSMS(to: trimmedRecipient, text: trimmedBody) { [weak self] succeeded, message in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.panelVM.isSendingSMS = false
+                if succeeded {
+                    self.panelVM.composeBody = ""
+                    self.panelVM.isComposerOpen = false
+                    self.panelVM.showToast(message)
+                    self.fetchSMS(showLoading: false, userTriggered: false)
+                } else {
+                    self.panelVM.composeError = message
+                    self.panelVM.showToast(message, isWarning: true)
+                }
+            }
+        }
+    }
+
+    private func savedPhoneNumber(for iccid: String?) -> String? {
+        let map = UserDefaults.standard.dictionary(forKey: Self.phoneByICCIDKey) as? [String: String] ?? [:]
+        let key = (iccid?.isEmpty == false) ? iccid! : "default"
+        let value = map[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (value?.isEmpty == false) ? value : nil
+    }
+
+    private func saveCustomPhoneNumber(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var map = UserDefaults.standard.dictionary(forKey: Self.phoneByICCIDKey) as? [String: String] ?? [:]
+        let key = (panelVM.currentICCID?.isEmpty == false) ? panelVM.currentICCID! : "default"
+        if trimmed.isEmpty {
+            map.removeValue(forKey: key)
+            panelVM.phoneNumber = nil
+            panelVM.showToast("已清除自定义号码")
+        } else {
+            map[key] = trimmed
+            panelVM.phoneNumber = trimmed
+            panelVM.showToast("已保存本机号码")
+        }
+        UserDefaults.standard.set(map, forKey: Self.phoneByICCIDKey)
+        panelVM.isEditingPhoneNumber = false
+    }
+
     private func updateSMSPollingTimer() {
-        guard panelIsOpen, panelVM.activeTab == .sms else {
+        guard panelIsOpen, !displayAsleep, usbModemPresent, panelVM.activeTab == .sms else {
             stopSMSPollTimer()
             return
         }
         guard smsPollTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 8, repeating: 8, leeway: .seconds(1))
+        timer.schedule(deadline: .now() + 8, repeating: 8, leeway: .seconds(2))
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
-                self?.fetchSMS(showLoading: false)
+                self?.fetchSMS(showLoading: false, userTriggered: false)
             }
         }
         smsPollTimer = timer
@@ -899,17 +1117,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func rebootModuleFromUser() {
         guard !panelVM.isRebootingModule else { return }
         panelVM.isRebootingModule = true
-        client.rebootModule { [weak self] succeeded in
+        modemService.rebootModule { [weak self] succeeded in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.panelVM.isRebootingModule = false
                 if succeeded {
                     self.panelVM.showToast("已发送重启 4G 模块指令", isWarning: true)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-                        self?.refreshDJOneHub(userTriggered: false)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                        if self?.panelIsOpen == true {
+                            self?.refreshModemStatus(userTriggered: false)
+                        }
                     }
                 } else {
-                    self.panelVM.showToast("重启模块失败，请检查 DJOneHub", isWarning: true)
+                    self.panelVM.showToast("重启模块失败，请检查 USB 连接", isWarning: true)
+                }
+            }
+        }
+    }
+
+    private func switchModuleToECMFromUser() {
+        guard !panelVM.isSwitchingECM else { return }
+        panelVM.isSwitchingECM = true
+        modemService.switchToECMMode { [weak self] succeeded, message in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.panelVM.isSwitchingECM = false
+                self.panelVM.showToast(message, isWarning: !succeeded)
+                if succeeded {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                        self?.networkMonitor.refreshNow(reloadInterfaces: true)
+                        if self?.panelIsOpen == true {
+                            self?.refreshModemStatus(userTriggered: false)
+                        }
+                    }
                 }
             }
         }
@@ -946,23 +1186,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         switch mode {
         case 0: return "短信模式"
         case 1: return "上网模式"
-        case 2: return "实验模式 2"
-        case 3: return "实验模式 3"
+        case 2: return "MBIM 模式"
+        case 3: return "RNDIS 模式"
         default: return "--"
-        }
-    }
-
-    private func openDJOneHub() {
-        NSWorkspace.shared.open(URL(string: "http://127.0.0.1:7575")!)
-    }
-
-    private func openDJOneHubLog() {
-        let logURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/NetXD/djonehub.log")
-        if FileManager.default.fileExists(atPath: logURL.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([logURL])
-        } else {
-            panelVM.showToast("暂无日志文件", isWarning: true)
         }
     }
 

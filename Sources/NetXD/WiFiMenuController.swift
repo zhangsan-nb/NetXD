@@ -36,12 +36,43 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
         qos: .userInitiated
     )
     private var networksBySSID: [String: CWNetwork] = [:]
+    private var lastScannedItems: [WiFiNetworkItem] = []
     private lazy var locationManager: CLLocationManager = {
         let manager = CLLocationManager()
         manager.delegate = self
         return manager
     }()
     private var authorizationRequestInFlight = false
+
+    /// Ultra-fast (<1 ms) read of current Wi-Fi SSID/RSSI/band with ZERO radio channel scan
+    /// and ZERO CoreWLAN CWConfiguration allocation. Preserves any previously scanned list.
+    func refreshCurrentConnectionOnly() {
+        scanQueue.async { [weak self] in
+            guard let self else { return }
+            let summary = self.currentConnectionSummary()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let updatedItems = self.lastScannedItems.map { item in
+                    WiFiNetworkItem(
+                        ssid: item.ssid,
+                        rssi: item.rssi,
+                        signalStrength: item.signalStrength,
+                        isSecured: item.isSecured,
+                        isKnown: item.isKnown,
+                        bandLabel: item.bandLabel,
+                        isCurrent: item.ssid == summary.ssid
+                    )
+                }
+                self.lastScannedItems = updatedItems
+                self.onStateChange?(.ready(
+                    networks: updatedItems,
+                    currentSSID: summary.ssid,
+                    currentRSSI: summary.rssi,
+                    currentBand: summary.band
+                ))
+            }
+        }
+    }
 
     func currentConnectionSummary() -> (ssid: String?, rssi: Int?, band: String?) {
         guard let interface = CWWiFiClient.shared().interface(),
@@ -175,6 +206,7 @@ final class WiFiMenuController: NSObject, CLLocationManagerDelegate {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.networksBySSID = strongest
+                    self.lastScannedItems = items
                     self.onStateChange?(.ready(
                         networks: items,
                         currentSSID: currentSSID,

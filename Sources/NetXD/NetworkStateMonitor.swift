@@ -24,6 +24,20 @@ enum NetworkRouteSwitchOutcome {
     case failed(String)
 }
 
+struct NetworkSnapshot: Equatable {
+    let activeNetwork: ActiveNetwork
+    let primaryInterface: String?
+    let cellularInterfaces: Set<String>
+    let hasActiveCellularLink: Bool
+
+    static let offline = NetworkSnapshot(
+        activeNetwork: .offline,
+        primaryInterface: nil,
+        cellularInterfaces: [],
+        hasActiveCellularLink: false
+    )
+}
+
 struct CellularRecoveryState {
     let interfaceName: String?
     let isActive: Bool
@@ -36,20 +50,32 @@ struct CellularRecoveryState {
 }
 
 final class NetworkStateMonitor {
-    var onChange: ((ActiveNetwork) -> Void)?
+    var onSnapshotChange: ((NetworkSnapshot) -> Void)?
 
     private let pathMonitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "dev.zeyaosiyu.NetXD.network", qos: .utility)
     private var wifiTimer: DispatchSourceTimer?
-    private var lastState: ActiveNetwork?
+    private var lastSnapshot: NetworkSnapshot?
+    private var displayAsleep = false
+
+    // Reused across all checks on `queue` (avoids creating a new Mach IPC session every tick).
+    private lazy var dynamicStore: SCDynamicStore? = {
+        SCDynamicStoreCreate(nil, "NetXD.Monitor" as CFString, nil, nil)
+    }()
+
+    // Cached on `queue` and refreshed only on path changes / wake / explicit reload.
+    private var cachedCellularInterfaces: Set<String> = []
+    private var hasLoadedCellularInterfaces = false
 
     private lazy var wifiInterfaceName: String? = {
         CWWiFiClient.shared().interface()?.interfaceName
     }()
 
-    private func cellularInterfaceNames() -> Set<String> {
+    private func reloadCellularInterfacesLocked() -> Set<String> {
         guard let preferences = SCPreferencesCreate(nil, "NetXD" as CFString, nil),
               let services = SCNetworkServiceCopyAll(preferences) as? [SCNetworkService] else {
+            cachedCellularInterfaces = []
+            hasLoadedCellularInterfaces = true
             return []
         }
 
@@ -63,7 +89,16 @@ final class NetworkStateMonitor {
                 names.insert(bsdName)
             }
         }
+        cachedCellularInterfaces = names
+        hasLoadedCellularInterfaces = true
         return names
+    }
+
+    private func currentCellularInterfacesLocked(forceReload: Bool) -> Set<String> {
+        if forceReload || !hasLoadedCellularInterfaces {
+            return reloadCellularInterfacesLocked()
+        }
+        return cachedCellularInterfaces
     }
 
     static func isCellularInterface(_ interface: SCNetworkInterface) -> Bool {
@@ -73,37 +108,35 @@ final class NetworkStateMonitor {
             displayName.contains("baiwang")
     }
 
-    func hasActiveCellularLink() -> Bool {
-        let candidates = cellularInterfaceNames()
-        guard !candidates.isEmpty else { return false }
-        let states = interfaceLinkStates()
-        return candidates.contains { name in
-            guard let link = states[name] else { return false }
-            return link.isActive && isLinkActive(name) && link.hasIPv4Address
-        }
-    }
-
     func start() {
         pathMonitor.pathUpdateHandler = { [weak self] _ in
-            self?.refresh()
+            self?.refresh(reloadInterfaces: true)
         }
         pathMonitor.start(queue: queue)
-        queue.async { [weak self] in self?.refresh() }
+        queue.async { [weak self] in self?.refresh(reloadInterfaces: true) }
     }
 
     func stop() {
         pathMonitor.cancel()
-        onChange = nil
+        onSnapshotChange = nil
         queue.async { [weak self] in self?.stopWiFiTimer() }
     }
 
-    func activeInterfaceName() -> String? {
-        primaryInterfaceName()
+    func setDisplayAsleep(_ asleep: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.displayAsleep != asleep else { return }
+            self.displayAsleep = asleep
+            if asleep {
+                self.stopWiFiTimer()
+            } else {
+                self.refresh(reloadInterfaces: false)
+            }
+        }
     }
 
-    func refreshNow() {
+    func refreshNow(reloadInterfaces: Bool = true) {
         queue.async { [weak self] in
-            self?.refresh()
+            self?.refresh(reloadInterfaces: reloadInterfaces)
         }
     }
 
@@ -113,8 +146,8 @@ final class NetworkStateMonitor {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
-            let primary = self.primaryInterfaceName()
-            var candidates = self.cellularInterfaceNames()
+            let primary = self.primaryInterfaceNameLocked()
+            var candidates = self.currentCellularInterfacesLocked(forceReload: true)
             if let preferredInterface {
                 candidates.insert(preferredInterface)
             }
@@ -122,13 +155,13 @@ final class NetworkStateMonitor {
             let states = self.interfaceLinkStates()
             let selected = candidates.first(where: { name in
                 guard let state = states[name] else { return false }
-                return state.isActive && self.isLinkActive(name) &&
+                return state.isActive && self.isLinkActiveLocked(name) &&
                     state.hasIPv4Address && primary == name
             }) ?? candidates.first(where: { states[$0] != nil })
                 ?? preferredInterface
                 ?? candidates.sorted().first
             let link = selected.flatMap { states[$0] }
-            let isActive = selected.map { self.isLinkActive($0) } == true &&
+            let isActive = selected.map { self.isLinkActiveLocked($0) } == true &&
                 link?.isActive == true
             let result = CellularRecoveryState(
                 interfaceName: selected,
@@ -147,32 +180,51 @@ final class NetworkStateMonitor {
         // at the same moment, so perform a few bounded one-shot checks.
         for delay in [2.0, 10.0, 25.0] {
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.refresh()
+                self?.refresh(reloadInterfaces: true)
             }
         }
     }
 
-    private func refresh() {
-        let primary = primaryInterfaceName()
+    private func refresh(reloadInterfaces: Bool) {
+        let primary = primaryInterfaceNameLocked()
+        let cellularSet = currentCellularInterfacesLocked(forceReload: reloadInterfaces)
         let state: ActiveNetwork
 
         if primary == nil {
             state = .offline
         } else if primary == wifiInterfaceName {
-            state = .wifi(signal: wifiSignal())
-        } else if let primary, cellularInterfaceNames().contains(primary) {
+            state = .wifi(signal: quantizedWiFiSignal())
+        } else if let primary, cellularSet.contains(primary) {
             state = .cellular
         } else {
             // 仅展示本项目关心的 Wi-Fi 与 DJI 4G；其他接口不冒充 4G。
             state = .offline
         }
 
+        let hasCellularLink: Bool
+        if state == .cellular {
+            hasCellularLink = true
+        } else if cellularSet.isEmpty {
+            hasCellularLink = false
+        } else {
+            let states = interfaceLinkStates()
+            hasCellularLink = cellularSet.contains { name in
+                guard let link = states[name] else { return false }
+                return link.isActive && isLinkActiveLocked(name) && link.hasIPv4Address
+            }
+        }
+
         updateWiFiTimer(for: state)
-        publish(state)
+        publish(NetworkSnapshot(
+            activeNetwork: state,
+            primaryInterface: primary,
+            cellularInterfaces: cellularSet,
+            hasActiveCellularLink: hasCellularLink
+        ))
     }
 
-    private func primaryInterfaceName() -> String? {
-        guard let store = SCDynamicStoreCreate(nil, "NetXD" as CFString, nil, nil),
+    private func primaryInterfaceNameLocked() -> String? {
+        guard let store = dynamicStore,
               let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString)
                 as? [String: Any] else {
             return nil
@@ -180,8 +232,8 @@ final class NetworkStateMonitor {
         return value[kSCDynamicStorePropNetPrimaryInterface as String] as? String
     }
 
-    private func isLinkActive(_ interfaceName: String) -> Bool {
-        guard let store = SCDynamicStoreCreate(nil, "NetXD.Link" as CFString, nil, nil),
+    private func isLinkActiveLocked(_ interfaceName: String) -> Bool {
+        guard let store = dynamicStore,
               let value = SCDynamicStoreCopyValue(
                 store,
                 "State:/Network/Interface/\(interfaceName)/Link" as CFString
@@ -220,23 +272,26 @@ final class NetworkStateMonitor {
         return rawAddress != 0 && (rawAddress & 0xffff0000) != 0xa9fe0000
     }
 
-    private func wifiSignal() -> Double? {
+    /// Quantized to 4 discrete visual levels (0, 1/3, 2/3, 1) to eliminate redundant
+    /// status bar redraws when RSSI jitters by 1-2 dBm within the same bar count.
+    private func quantizedWiFiSignal() -> Double? {
         guard let interface = CWWiFiClient.shared().interface(),
               interface.powerOn(),
               interface.rssiValue() < 0 else {
             return nil
         }
 
-        // -90 dBm 视为 0，-45 dBm 视为满格，供 SF Symbol 可变图层渲染。
-        return min(1, max(0, Double(interface.rssiValue() + 90) / 45))
+        let normalized = min(1, max(0, Double(interface.rssiValue() + 90) / 45))
+        let levels = Int(ceil(normalized * 3))
+        return Double(levels) / 3.0
     }
 
     private func updateWiFiTimer(for state: ActiveNetwork) {
-        if case .wifi = state {
+        if case .wifi = state, !displayAsleep {
             guard wifiTimer == nil else { return }
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(2))
-            timer.setEventHandler { [weak self] in self?.refresh() }
+            timer.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(5))
+            timer.setEventHandler { [weak self] in self?.refresh(reloadInterfaces: false) }
             wifiTimer = timer
             timer.resume()
         } else {
@@ -250,11 +305,11 @@ final class NetworkStateMonitor {
         wifiTimer = nil
     }
 
-    private func publish(_ state: ActiveNetwork) {
-        guard state != lastState else { return }
-        lastState = state
+    private func publish(_ snapshot: NetworkSnapshot) {
+        guard snapshot != lastSnapshot else { return }
+        lastSnapshot = snapshot
         DispatchQueue.main.async { [weak self] in
-            self?.onChange?(state)
+            self?.onSnapshotChange?(snapshot)
         }
     }
 

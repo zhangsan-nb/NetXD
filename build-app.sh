@@ -19,11 +19,6 @@ cp ".build/release/$APP_NAME" "$APP_BUILD/Contents/MacOS/$APP_NAME"
 
 cp "$PROJECT_DIR/Resources/Info.plist" "$APP_BUILD/Contents/Info.plist"
 cp "$PROJECT_DIR/Resources/NetXD.icns" "$APP_BUILD/Contents/Resources/NetXD.icns"
-/usr/bin/ditto --norsrc --noextattr --noqtn --noacl \
-    "$PROJECT_DIR/Vendor/DJOneHub" "$APP_BUILD/Contents/Resources/DJOneHub"
-chmod 755 \
-    "$APP_BUILD/Contents/Resources/DJOneHub/bin/djonehub-macos" \
-    "$APP_BUILD/Contents/Resources/DJOneHub/lib/libusb-1.0.0.dylib"
 printf 'APPL????' > "$APP_BUILD/Contents/PkgInfo"
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUILD"
 

@@ -102,14 +102,6 @@ struct MagpiePanelView: View {
                 .keyboardShortcut("r", modifiers: .command)
 
                 MagpieIconButton(
-                    systemName: "arrow.up.right.square",
-                    tooltip: "打开 DJOneHub 本地管理页",
-                    palette: palette
-                ) {
-                    vm.onOpenDJOneHub?()
-                }
-
-                MagpieIconButton(
                     systemName: "gearshape",
                     tooltip: "偏好设置 (⌘,)",
                     palette: palette,
@@ -817,7 +809,10 @@ struct MagpiePanelView: View {
 
     private var cellularSubtitle: String {
         guard vm.moduleDetected else {
-            return vm.hubOnline ? "未检测到 USB 模块" : "DJOneHub 服务未就绪"
+            if let err = vm.modemErrorText, !err.isEmpty {
+                return err
+            }
+            return "未检测到 USB 模块"
         }
         if vm.registration == "--" || vm.registration.isEmpty {
             return vm.networkMode
@@ -851,11 +846,28 @@ struct MagpiePanelView: View {
 
             MagpieDivider(palette: palette)
 
-            HStack {
-                Text("USB 唤醒自动恢复：已就绪")
+            HStack(spacing: 6) {
+                Text("USB 唤醒恢复：已就绪")
                     .font(.system(size: 11))
                     .foregroundColor(palette.muted)
                 Spacer()
+                if let mode = vm.usbMode, mode != 1 {
+                    MagpiePill(
+                        palette: palette,
+                        interactive: !vm.isSwitchingECM,
+                        height: 22,
+                        horizontalPadding: 8
+                    ) {
+                        vm.onSwitchToECM?()
+                    } content: {
+                        if vm.isSwitchingECM {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(vm.isSwitchingECM ? "切换中…" : "切 ECM 上网")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(palette.accent)
+                    }
+                }
                 MagpiePill(
                     palette: palette,
                     interactive: !vm.isRebootingModule,
@@ -867,7 +879,7 @@ struct MagpiePanelView: View {
                     if vm.isRebootingModule {
                         ProgressView().controlSize(.mini)
                     }
-                    Text(vm.isRebootingModule ? "正在重启…" : "重启 4G 模块")
+                    Text(vm.isRebootingModule ? "正在重启…" : "重启模块")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(palette.fg)
                 }
@@ -929,53 +941,24 @@ struct MagpiePanelView: View {
     private var smsInboxView: some View {
         VStack(spacing: 6) {
             MagpieCard(palette: palette) {
-                // Search & Manual Refresh Header
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(palette.muted)
+                // Single Unified Toolbar: Phone Number (click to edit) | On-demand Search | Compose
+                smsUnifiedToolbar
 
-                    TextField("搜索发件人、短信内容或验证码…", text: $vm.smsSearchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
-                        .foregroundColor(palette.fg)
-
-                    if !vm.smsSearchText.isEmpty {
-                        Button {
-                            vm.smsSearchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(palette.faint)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    MagpiePill(
-                        palette: palette,
-                        interactive: !vm.isPullingSMS,
-                        height: 22,
-                        horizontalPadding: 8
-                    ) {
-                        vm.onPullSMS?()
-                    } content: {
-                        Text(vm.isPullingSMS ? "收取中…" : "立即收取")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(palette.fg)
-                    }
+                // Inline SMS Composer Drawer (.card-2)
+                if vm.isComposerOpen {
+                    MagpieDivider(palette: palette)
+                    smsComposerDrawer
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
 
                 MagpieDivider(palette: palette)
 
                 // Module disconnected cache notice
-                if !vm.moduleDetected && vm.hubOnline {
+                if !vm.moduleDetected {
                     HStack(spacing: 6) {
                         Circle()
                             .fill(palette.amber)
                             .frame(width: 5.5, height: 5.5)
-                        Text("未检测到 4G 模块，当前显示 DJOneHub 本地缓存短信")
+                        Text(vm.modemErrorText ?? "未检测到 4G 模块，当前显示本地缓存短信")
                             .font(.system(size: 11.5))
                             .foregroundColor(palette.amber)
                             .lineLimit(1)
@@ -989,12 +972,7 @@ struct MagpiePanelView: View {
                 }
 
                 // SMS Content Area
-                if !vm.hubOnline && vm.smsMessages.isEmpty {
-                    emptySMSState(
-                        title: "无法连接 DJOneHub",
-                        subtitle: vm.smsErrorText ?? "请确认本地服务 127.0.0.1:7575 正在运行"
-                    )
-                } else if vm.isLoadingSMS && vm.smsMessages.isEmpty {
+                if vm.isLoadingSMS && vm.smsMessages.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("正在读取短信…")
@@ -1037,6 +1015,11 @@ struct MagpiePanelView: View {
                                             message.content,
                                             toastMessage: "已复制来自 \(message.sender) 的短信"
                                         )
+                                    },
+                                    onReply: {
+                                        withAnimation(.easeOut(duration: 0.15)) {
+                                            vm.openReplyComposer(to: message.sender)
+                                        }
                                     }
                                 )
                             }
@@ -1053,12 +1036,212 @@ struct MagpiePanelView: View {
                     .foregroundColor(palette.muted)
                     .lineLimit(1)
                 Spacer()
-                MagpieTextButton(title: "管理页发短信 ↗", palette: palette, fontSize: 11) {
-                    vm.onOpenDJOneHub?()
-                }
             }
             .padding(.horizontal, 4)
         }
+    }
+
+    private var smsUnifiedToolbar: some View {
+        HStack(spacing: 6) {
+            if vm.isEditingPhoneNumber {
+                Image(systemName: "simcard")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(palette.muted)
+                    .frame(width: 15)
+
+                TextField("输入本机号码", text: $vm.phoneNumberDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(palette.fg)
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(palette.card2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(palette.accent, lineWidth: 1)
+                    )
+                    .onSubmit {
+                        vm.onSaveCustomPhoneNumber?(vm.phoneNumberDraft)
+                    }
+
+                MagpieTextButton(title: "取消", palette: palette, fontSize: 11) {
+                    vm.isEditingPhoneNumber = false
+                }
+
+                Button {
+                    vm.onSaveCustomPhoneNumber?(vm.phoneNumberDraft)
+                } label: {
+                    Text("保存")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(palette.accent)
+                        )
+                }
+                .buttonStyle(.plain)
+            } else if vm.isSMSSearchOpen {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(palette.accent)
+                    .frame(width: 15)
+
+                TextField("搜索发件人、短信内容或验证码…", text: $vm.smsSearchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.fg)
+
+                MagpieIconButton(
+                    systemName: "xmark",
+                    tooltip: "退出搜索 (Esc)",
+                    palette: palette
+                ) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        vm.isSMSSearchOpen = false
+                        vm.smsSearchText = ""
+                    }
+                }
+            } else {
+                SMSPhoneNumberButton(
+                    phoneNumber: vm.phoneNumber,
+                    moduleDetected: vm.moduleDetected,
+                    simInserted: vm.simInserted,
+                    palette: palette
+                ) {
+                    guard vm.moduleDetected && vm.simInserted else { return }
+                    vm.phoneNumberDraft = vm.phoneNumber ?? ""
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        vm.isEditingPhoneNumber = true
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                MagpieIconButton(
+                    systemName: "magnifyingglass",
+                    tooltip: "搜索短信",
+                    palette: palette
+                ) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        vm.isSMSSearchOpen = true
+                    }
+                }
+
+                MagpiePill(
+                    palette: palette,
+                    interactive: vm.moduleDetected,
+                    isOpen: vm.isComposerOpen,
+                    height: 23,
+                    horizontalPadding: 8
+                ) {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        vm.isComposerOpen.toggle()
+                        vm.composeError = nil
+                    }
+                } content: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(vm.isComposerOpen ? palette.accent : (vm.moduleDetected ? palette.fg2 : palette.faint))
+                    Text("发短信")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(vm.moduleDetected ? palette.fg : palette.faint)
+                }
+            }
+        }
+        .frame(height: 36)
+        .padding(.horizontal, 10)
+    }
+
+    private var smsComposerDrawer: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text("收件人")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(palette.muted)
+                    .frame(width: 40, alignment: .leading)
+
+                TextField("如 10010 或手机号", text: $vm.composeRecipient)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(palette.fg)
+                    .padding(.horizontal, 8)
+                    .frame(height: 25)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(palette.card)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(palette.line, lineWidth: 1)
+                    )
+            }
+
+            TextField("输入短信内容（支持中文与长短信）", text: $vm.composeBody, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundColor(palette.fg)
+                .lineLimit(2 ... 4)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(palette.card)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(palette.line, lineWidth: 1)
+                )
+
+            if let err = vm.composeError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.red)
+            }
+
+            HStack(spacing: 6) {
+                Text("\(vm.composeBody.count) 字")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundColor(palette.muted)
+
+                Spacer()
+
+                MagpieTextButton(title: "取消", palette: palette, fontSize: 11.5) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        vm.isComposerOpen = false
+                        vm.composeError = nil
+                    }
+                }
+
+                Button {
+                    vm.onSendSMS?(vm.composeRecipient, vm.composeBody)
+                } label: {
+                    HStack(spacing: 4) {
+                        if vm.isSendingSMS {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(vm.isSendingSMS ? "发送中…" : "发送")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(vm.isSendingSMS ? palette.accent.opacity(0.65) : palette.accent)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isSendingSMS)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(palette.card2)
     }
 
     private func emptySMSState(title: String, subtitle: String) -> some View {
@@ -1129,24 +1312,23 @@ struct MagpiePanelView: View {
 
             MagpieDivider(palette: palette)
 
-            // Row 3: DJOneHub service
+            // Row 3: Native USB AT Modem Engine
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text("DJOneHub 本地服务")
+                    Text("4G 模块直连引擎")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(palette.fg)
-                    Text("127.0.0.1:7575 · \(vm.hubOnline ? "运行中" : "未连接")")
-                        .font(.system(size: 11.5, design: .monospaced))
+                    Text("原生 IOKit USB · \(vm.moduleDetected ? "已连接" : "未检测到模块")")
+                        .font(.system(size: 11.5))
                         .foregroundColor(palette.muted)
                 }
                 Spacer(minLength: 8)
-                MagpiePill(palette: palette, interactive: true) {
-                    vm.onOpenLog?()
-                } content: {
-                    Text("查看日志")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(palette.fg)
-                }
+                Text(vm.moduleDetected ? "直连中" : "待机")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(vm.moduleDetected ? palette.green : palette.muted)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(vm.moduleDetected ? palette.greenSoft : palette.segTrack))
             }
             .padding(.vertical, 8)
             .padding(.horizontal, 11)
@@ -1263,9 +1445,9 @@ struct MagpiePanelView: View {
             } else {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(vm.hubOnline ? palette.green : palette.amber)
+                        .fill(vm.moduleDetected ? palette.green : palette.faint)
                         .frame(width: 5.5, height: 5.5)
-                    Text(vm.hubOnline ? "DJOneHub :7575" : "DJOneHub 未连接")
+                    Text(vm.moduleDetected ? "USB 直连 · QDC507" : "未检测到 4G 模块")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(palette.muted)
                         .lineLimit(1)
@@ -1274,15 +1456,10 @@ struct MagpiePanelView: View {
 
             Spacer(minLength: 6)
 
-            HStack(spacing: 2) {
-                MagpieTextButton(title: "打开 DJOneHub", palette: palette) {
-                    vm.onOpenDJOneHub?()
-                }
-                MagpieTextButton(title: "退出", palette: palette) {
-                    vm.onQuit?()
-                }
-                .keyboardShortcut("q", modifiers: .command)
+            MagpieTextButton(title: "退出", palette: palette) {
+                vm.onQuit?()
             }
+            .keyboardShortcut("q", modifiers: .command)
         }
         .frame(minHeight: 30)
         .padding(.leading, 14)
@@ -1363,16 +1540,30 @@ private struct SMSMessageRow: View {
     let onToggleExpand: () -> Void
     let onCopyCode: (String) -> Void
     let onCopyFull: () -> Void
+    let onReply: () -> Void
 
     @State private var isHovered = false
 
+    private var isOutgoing: Bool {
+        message.isOutgoing == true
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(message.sender)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(isOutgoing ? "发往 \(message.sender)" : message.sender)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(palette.fg)
                     .lineLimit(1)
+
+                if isOutgoing {
+                    Text("已发送")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(palette.muted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(palette.segTrack))
+                }
 
                 Spacer(minLength: 6)
 
@@ -1389,7 +1580,7 @@ private struct SMSMessageRow: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if let code = message.code {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
                         onCopyCode(code)
                     } label: {
@@ -1418,9 +1609,10 @@ private struct SMSMessageRow: View {
                     Spacer()
 
                     if isExpanded {
-                        MagpieTextButton(title: "复制全文", palette: palette, fontSize: 11) {
-                            onCopyFull()
+                        if !isOutgoing {
+                            MagpieTextButton(title: "回复", palette: palette, fontSize: 11, action: onReply)
                         }
+                        MagpieTextButton(title: "复制全文", palette: palette, fontSize: 11, action: onCopyFull)
                     } else {
                         Text("点击展开")
                             .font(.system(size: 10.5))
@@ -1429,21 +1621,75 @@ private struct SMSMessageRow: View {
                 }
                 .padding(.top, 3)
             } else if isExpanded {
-                HStack {
+                HStack(spacing: 4) {
                     Spacer()
-                    MagpieTextButton(title: "复制全文", palette: palette, fontSize: 11) {
-                        onCopyFull()
+                    if !isOutgoing {
+                        MagpieTextButton(title: "回复", palette: palette, fontSize: 11, action: onReply)
                     }
+                    MagpieTextButton(title: "复制全文", palette: palette, fontSize: 11, action: onCopyFull)
                 }
-                .padding(.top, 2)
             }
         }
         .padding(.horizontal, 11)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8.5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(isHovered ? palette.card2 : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture(perform: onToggleExpand)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct SMSPhoneNumberButton: View {
+    let phoneNumber: String?
+    let moduleDetected: Bool
+    let simInserted: Bool
+    let palette: MagpiePalette
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var canEdit: Bool {
+        moduleDetected && simInserted
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "simcard")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(moduleDetected ? palette.muted : palette.faint)
+
+                if let number = phoneNumber, !number.isEmpty {
+                    Text(number)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(palette.fg)
+                        .lineLimit(1)
+                } else if !moduleDetected {
+                    Text("未连接模块")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.faint)
+                } else if !simInserted {
+                    Text("未检测到 SIM")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.faint)
+                } else {
+                    Text("点击录入本机号码")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.muted)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(canEdit && isHovered ? palette.pillHover : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canEdit)
+        .help(canEdit ? "点击直接编辑本机号码" : "")
         .onHover { isHovered = $0 }
     }
 }

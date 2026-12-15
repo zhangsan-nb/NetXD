@@ -68,24 +68,31 @@ final class PanelViewModel: ObservableObject {
     @Published var passwordError: String?
     @Published var isWiFiFlashing: Bool = false
 
-    // DJI 4G & DJOneHub
-    @Published var hubOnline: Bool = false
+    // DJI 4G (Native USB AT)
     @Published var moduleDetected: Bool = false
+    @Published var modemErrorText: String?
     @Published var operatorDisplay: String = "--"
     @Published var networkMode: String = "--"
     @Published var registration: String = "--"
     @Published var signalDBM: Int?
     @Published var signalDots: Int = 0
     @Published var simInserted: Bool = false
+    @Published var currentICCID: String?
+    @Published var phoneNumber: String?
+    @Published var isEditingPhoneNumber: Bool = false
+    @Published var phoneNumberDraft: String = ""
+    @Published var usbMode: Int?
     @Published var usbModeDescription: String = "--"
     @Published var sessionRxText: String = "--"
     @Published var sessionTxText: String = "--"
     @Published var isRefreshing: Bool = false
     @Published var isRebootingModule: Bool = false
+    @Published var isSwitchingECM: Bool = false
 
     // SMS
     @Published var smsMessages: [SMSMessage] = []
     @Published var smsStatus: SMSStatus?
+    @Published var isSMSSearchOpen: Bool = false
     @Published var smsSearchText: String = ""
     @Published var isLoadingSMS: Bool = false
     @Published var isPullingSMS: Bool = false
@@ -93,6 +100,11 @@ final class PanelViewModel: ObservableObject {
     @Published var hasUnreadSMS: Bool = false
     @Published var smsErrorText: String?
     @Published var flashingCodeID: String?
+    @Published var isComposerOpen: Bool = false
+    @Published var composeRecipient: String = ""
+    @Published var composeBody: String = ""
+    @Published var isSendingSMS: Bool = false
+    @Published var composeError: String?
 
     // Toast
     @Published var toast: PanelToast?
@@ -104,13 +116,14 @@ final class PanelViewModel: ObservableObject {
     var onRescanWiFi: (() -> Void)?
     var onOpenWiFiSettings: (() -> Void)?
     var onOpenLocationSettings: (() -> Void)?
-    var onOpenDJOneHub: (() -> Void)?
-    var onOpenLog: (() -> Void)?
     var onRebootModule: (() -> Void)?
+    var onSwitchToECM: (() -> Void)?
     var onSetDuoEnabled: ((Bool) -> Void)?
     var onSetAppearance: ((PanelAppearance) -> Void)?
     var onFetchSMS: (() -> Void)?
     var onPullSMS: (() -> Void)?
+    var onSendSMS: ((String, String) -> Void)?
+    var onSaveCustomPhoneNumber: ((String) -> Void)?
     var onTabChanged: ((PanelTab) -> Void)?
     var onQuit: (() -> Void)?
 
@@ -274,14 +287,14 @@ final class PanelViewModel: ObservableObject {
 
     var smsTelemetryLine: String {
         guard let status = smsStatus else {
-            return hubOnline ? "已缓存 \(smsMessages.count) 条短信" : "DJOneHub 未连接"
+            return moduleDetected ? "自动轮询 8s · ME 自动清理" : "模块未连接 · 显示本地缓存"
         }
         if !moduleDetected {
-            return "模块未连接 · 已缓存 \(smsMessages.count) 条短信"
+            return "模块未连接 · 显示本地缓存"
         }
         let poll = status.polling ? "自动轮询 \(status.pollIntervalSeconds)s" : "自动轮询已关闭"
         let cleanup = status.autoCleanupME ? " · ME 自动清理" : ""
-        return "\(poll) · 已缓存 \(smsMessages.count) 条\(cleanup)"
+        return "\(poll)\(cleanup)"
     }
 
     // MARK: - State Updates
@@ -364,12 +377,23 @@ final class PanelViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: task)
     }
 
+    func openReplyComposer(to recipient: String) {
+        composeRecipient = recipient
+        composeError = nil
+        isComposerOpen = true
+    }
+
     func resetTransientUIOnClose() {
         isWiFiPickerOpen = false
         passwordTargetSSID = nil
         passwordInput = ""
         passwordError = nil
         wifiSearchText = ""
+        isEditingPhoneNumber = false
+        isSMSSearchOpen = false
+        smsSearchText = ""
+        isComposerOpen = false
+        composeError = nil
         inSettings = false
     }
 
