@@ -88,6 +88,19 @@ struct MagpiePanelView: View {
 
             HStack(spacing: 2) {
                 MagpieIconButton(
+                    systemName: vm.privacyModeEnabled ? "eye.slash.fill" : "eye",
+                    tooltip: vm.privacyModeEnabled ? "关闭演示隐私模式" : "开启演示隐私模式",
+                    palette: palette,
+                    isActive: vm.privacyModeEnabled
+                ) {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        let next = !vm.privacyModeEnabled
+                        vm.privacyModeEnabled = next
+                        vm.onSetPrivacyMode?(next)
+                    }
+                }
+
+                MagpieIconButton(
                     systemName: "arrow.clockwise",
                     tooltip: "刷新状态 (⌘R)",
                     palette: palette,
@@ -218,10 +231,14 @@ struct MagpiePanelView: View {
                 // Row 1: Active Default Route
                 activeRouteRow
 
-                // Row 2: Live Speed (only when online)
+                // Row 2: Live Speed + On-Demand Top App Traffic (only when online)
                 if vm.isOnline {
                     MagpieDivider(palette: palette)
                     liveSpeedRow
+                    if vm.isAppTrafficExpanded {
+                        MagpieDivider(palette: palette)
+                        appTrafficDrawer
+                    }
                 }
 
                 // Row 3: Wi-Fi Selector
@@ -243,10 +260,14 @@ struct MagpiePanelView: View {
                     cellularDetailDrawer
                 }
 
-                // Row 5: Session Traffic (when 4G module detected)
+                // Row 5: Persistent Cellular Traffic (session / today / month)
                 if vm.moduleDetected {
                     MagpieDivider(palette: palette)
                     sessionTrafficRow
+                    if vm.isTrafficExpanded {
+                        MagpieDivider(palette: palette)
+                        trafficDetailDrawer
+                    }
                 }
             }
         }
@@ -372,43 +393,100 @@ struct MagpiePanelView: View {
     }
 
     private var liveSpeedRow: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "arrow.up.arrow.down")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(palette.fg2)
-                .frame(width: 18, height: 18)
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                let next = !vm.isAppTrafficExpanded
+                vm.onToggleAppTraffic?(next)
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(palette.fg2)
+                    .frame(width: 18, height: 18)
 
-            Text("实时网速")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(palette.fg)
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 5) {
-                MagpiePill(palette: palette, horizontalPadding: 7) {
-                    Text("↓")
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.faint)
-                    Text(vm.downloadRateText)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("实时网速")
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundColor(palette.fg)
+                    HStack(spacing: 4) {
+                        Text("应用流量排行")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.muted)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(palette.faint)
+                            .rotationEffect(.degrees(vm.isAppTrafficExpanded ? 180 : 0))
+                    }
                 }
 
-                MagpiePill(palette: palette, horizontalPadding: 7) {
-                    Text("↑")
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.faint)
-                    Text(vm.uploadRateText)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundColor(palette.fg)
+                Spacer(minLength: 8)
+
+                HStack(spacing: 5) {
+                    MagpiePill(palette: palette, horizontalPadding: 7) {
+                        Text("↓")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.faint)
+                        Text(vm.downloadRateText)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(palette.fg)
+                    }
+
+                    MagpiePill(palette: palette, horizontalPadding: 7) {
+                        Text("↑")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.faint)
+                        Text(vm.uploadRateText)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(palette.fg)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.vertical, 7)
+            .padding(.leading, 11)
+            .padding(.trailing, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var appTrafficDrawer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if vm.topAppTraffic.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("加载中…")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(palette.muted)
+                }
+                .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 5.5) {
+                    ForEach(vm.topAppTraffic) { item in
+                        HStack(spacing: 8) {
+                            Text(item.name)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(palette.fg)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Spacer(minLength: 6)
+
+                            Text("↓ \(PanelViewModel.formatRate(item.rxBytesPerSec)) · ↑ \(PanelViewModel.formatRate(item.txBytesPerSec))")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(item.totalRate > 0 ? palette.fg2 : palette.muted)
+                                .lineLimit(1)
+                        }
+                    }
                 }
             }
-            .fixedSize(horizontal: true, vertical: false)
         }
-        .frame(minHeight: 40)
-        .padding(.vertical, 4)
-        .padding(.leading, 11)
-        .padding(.trailing, 9)
+        .padding(.top, 8)
+        .padding(.bottom, 9)
+        .padding(.leading, 38)
+        .padding(.trailing, 11)
+        .background(palette.card2)
     }
 
     private var wifiRow: some View {
@@ -747,11 +825,11 @@ struct MagpiePanelView: View {
 
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(vm.moduleDetected ? palette.green : palette.faint)
+                        .fill(cellularStatusDotColor)
                         .frame(width: 5.5, height: 5.5)
                     Text(cellularSubtitle)
                         .font(.system(size: 11.5))
-                        .foregroundColor(palette.muted)
+                        .foregroundColor((vm.isRecoveringCellularLink || vm.isCellularLinkStalled) ? palette.amber : palette.muted)
                         .lineLimit(1)
                 }
             }
@@ -807,6 +885,14 @@ struct MagpiePanelView: View {
         }
     }
 
+    private var cellularStatusDotColor: Color {
+        guard vm.moduleDetected else { return palette.faint }
+        if vm.isRecoveringCellularLink || vm.isCellularLinkStalled {
+            return palette.amber
+        }
+        return palette.green
+    }
+
     private var cellularSubtitle: String {
         guard vm.moduleDetected else {
             if let err = vm.modemErrorText, !err.isEmpty {
@@ -814,43 +900,67 @@ struct MagpiePanelView: View {
             }
             return "未检测到 USB 模块"
         }
-        if vm.registration == "--" || vm.registration.isEmpty {
-            return vm.networkMode
+        if vm.isRecoveringCellularLink {
+            return "正在恢复 4G 网卡…"
         }
-        return "\(vm.networkMode) · \(vm.registration)"
+        let base: String
+        if vm.registration == "--" || vm.registration.isEmpty {
+            base = vm.networkMode
+        } else {
+            base = "\(vm.networkMode) · \(vm.registration)"
+        }
+        if vm.isCellularLinkStalled {
+            return "\(base) · 网卡未就绪"
+        }
+        if !vm.privacyModeEnabled,
+           case .ready(let loc) = vm.cellLocationState,
+           let area = loc.shortArea, !area.isEmpty {
+            return "\(base) · \(area)"
+        }
+        return base
     }
 
     private var cellularDetailDrawer: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("SIM 卡与制式")
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.muted)
-                    Text("\(vm.simInserted ? "已插入" : "未检测到") · \(vm.networkMode)")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(palette.fg)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("网络注册")
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.muted)
-                    Text(vm.registration)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(palette.fg)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if vm.simPinStatus == .simPinRequired {
+                simPinUnlockSection
+                MagpieDivider(palette: palette)
             }
+
+            cellLocationSection
+
+            MagpieDivider(palette: palette)
+
+            socksProxySection
 
             MagpieDivider(palette: palette)
 
             HStack(spacing: 6) {
-                Text("USB 唤醒恢复：已就绪")
+                Text(
+                    vm.isRecoveringCellularLink
+                        ? "正在恢复 4G 网卡…"
+                        : (vm.isCellularLinkStalled ? "4G 网卡未就绪" : "USB 唤醒恢复：已就绪")
+                )
                     .font(.system(size: 11))
-                    .foregroundColor(palette.muted)
+                    .foregroundColor((vm.isRecoveringCellularLink || vm.isCellularLinkStalled) ? palette.amber : palette.muted)
                 Spacer()
+                if vm.isCellularLinkStalled || vm.isRecoveringCellularLink {
+                    MagpiePill(
+                        palette: palette,
+                        interactive: !vm.isRecoveringCellularLink,
+                        height: 22,
+                        horizontalPadding: 8
+                    ) {
+                        vm.onRecoverCellularLink?()
+                    } content: {
+                        if vm.isRecoveringCellularLink {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(vm.isRecoveringCellularLink ? "恢复中…" : "恢复网卡")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(palette.amber)
+                    }
+                }
                 if let mode = vm.usbMode, mode != 1 {
                     MagpiePill(
                         palette: palette,
@@ -892,48 +1002,394 @@ struct MagpiePanelView: View {
         .background(palette.card2)
     }
 
-    private var sessionTrafficRow: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "clock")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundColor(palette.fg2)
-                .frame(width: 18, height: 18)
+    private var simPinUnlockSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("SIM 卡已启用 PIN 锁定")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(palette.amber)
 
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text("本次流量")
-                    .font(.system(size: 13, weight: .medium))
+            HStack(spacing: 6) {
+                SecureField("输入 4–8 位 SIM PIN", text: $vm.simPinDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
                     .foregroundColor(palette.fg)
-                Text("本次会话")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(palette.muted)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(palette.card)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(palette.line, lineWidth: 1)
+                    )
+                    .onSubmit {
+                        vm.onUnlockSIMPin?(vm.simPinDraft)
+                    }
+
+                MagpiePill(
+                    palette: palette,
+                    interactive: !vm.isUnlockingSIMPin,
+                    height: 24,
+                    horizontalPadding: 9
+                ) {
+                    vm.onUnlockSIMPin?(vm.simPinDraft)
+                } content: {
+                    if vm.isUnlockingSIMPin {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(vm.isUnlockingSIMPin ? "解锁中…" : "解锁")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(palette.accent)
+                }
+            }
+
+            if let err = vm.simPinError, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(palette.red)
+            }
+        }
+    }
+
+    private var socksProxySection: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text("双网代理与分流")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.muted)
+                    if vm.socksProxyState.isRunning {
+                        Circle()
+                            .fill(palette.green)
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                Text(socksProxyStatusText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(socksProxyStatusColor)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: 6)
 
-            HStack(spacing: 5) {
-                MagpiePill(palette: palette, horizontalPadding: 7) {
-                    Text("↓")
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.faint)
-                    Text(vm.sessionRxText)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundColor(palette.fg)
-                }
+            MagpiePill(
+                palette: palette,
+                interactive: true,
+                height: 22,
+                horizontalPadding: 9
+            ) {
+                vm.onOpenSplitRoutingWindow?()
+            } content: {
+                Text("打开配置…")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(palette.accent)
+            }
+        }
+    }
 
-                MagpiePill(palette: palette, horizontalPadding: 7) {
-                    Text("↑")
+    private var socksProxyStatusText: String {
+        switch vm.socksProxyState {
+        case .stopped:
+            return "未开启"
+        case .running(let port, let iface, let conns):
+            if let iface, !iface.isEmpty {
+                return ":\(port) (\(iface)) · \(conns) 连接"
+            }
+            return ":\(port) · 等待 4G 网卡"
+        case .failed(let msg):
+            return msg
+        }
+    }
+
+    private var socksProxyStatusColor: Color {
+        switch vm.socksProxyState {
+        case .running(_, let iface, _):
+            return (iface?.isEmpty == false) ? palette.green : palette.amber
+        case .failed:
+            return palette.amber
+        case .stopped:
+            return palette.muted
+        }
+    }
+
+    @ViewBuilder
+    private var cellLocationSection: some View {
+        switch vm.cellLocationState {
+        case .idle:
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("基站位置")
                         .font(.system(size: 11))
-                        .foregroundColor(palette.faint)
-                    Text(vm.sessionTxText)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(palette.muted)
+                    Text("未查询")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(palette.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                MagpiePill(
+                    palette: palette,
+                    interactive: true,
+                    height: 22,
+                    horizontalPadding: 8
+                ) {
+                    vm.onLocateCell?(false)
+                } content: {
+                    Image(systemName: "mappin.and.ellipse")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(palette.accent)
+                    Text("定位")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(palette.accent)
+                }
+            }
+
+        case .locating:
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("基站位置")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.muted)
+                    Text("正在查询基站坐标并解析地名…")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(palette.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                MagpiePill(palette: palette, height: 22, horizontalPadding: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text("定位中")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundColor(palette.fg)
                 }
             }
-            .fixedSize(horizontal: true, vertical: false)
+
+        case .ready(let loc):
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text("基站位置")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.muted)
+                        Text(loc.source.badgeText)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(loc.source.isFallback ? palette.amber : palette.muted)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(loc.source.isFallback ? palette.amber.opacity(0.14) : palette.card)
+                            )
+                    }
+                    Text(vm.privacyModeEnabled ? "位置已隐藏（隐私模式）" : loc.address)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(vm.privacyModeEnabled ? palette.muted : palette.fg)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(vm.privacyModeEnabled ? "••.••••, •••.••••" : loc.metaText)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(palette.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                HStack(spacing: 5) {
+                    MagpiePill(
+                        palette: palette,
+                        interactive: true,
+                        height: 22,
+                        horizontalPadding: 8
+                    ) {
+                        vm.onOpenLocationInMaps?()
+                    } content: {
+                        Text("地图")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(palette.fg)
+                    }
+
+                    MagpiePill(
+                        palette: palette,
+                        interactive: true,
+                        height: 22,
+                        horizontalPadding: 6
+                    ) {
+                        vm.onLocateCell?(true)
+                    } content: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(palette.fg2)
+                    }
+                    .help("重新定位")
+                }
+            }
+
+        case .notFound:
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("基站位置")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.muted)
+                    Text("免费基站库暂未收录当前基站")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(palette.amber)
+                        .lineLimit(1)
+                    Text("已尝试 cellocation 与 BeaconDB")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(palette.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                MagpiePill(
+                    palette: palette,
+                    interactive: true,
+                    height: 22,
+                    horizontalPadding: 8
+                ) {
+                    vm.onLocateCell?(true)
+                } content: {
+                    Text("重试")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(palette.fg)
+                }
+            }
+
+        case .failed(let message):
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("基站位置")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.muted)
+                    Text(message)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(palette.amber)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 6)
+                MagpiePill(
+                    palette: palette,
+                    interactive: true,
+                    height: 22,
+                    horizontalPadding: 8
+                ) {
+                    vm.onLocateCell?(true)
+                } content: {
+                    Text("重试")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(palette.fg)
+                }
+            }
         }
-        .padding(.vertical, 7)
-        .padding(.leading, 11)
-        .padding(.trailing, 9)
+    }
+
+    private var sessionTrafficRow: some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                vm.isTrafficExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundColor(palette.fg2)
+                    .frame(width: 18, height: 18)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("4G 流量")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(palette.fg)
+                    HStack(spacing: 4) {
+                        Text(vm.trafficScope.title)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(palette.muted)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(palette.faint)
+                            .rotationEffect(.degrees(vm.isTrafficExpanded ? 180 : 0))
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 5) {
+                    MagpiePill(palette: palette, horizontalPadding: 7) {
+                        Text("↓")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.faint)
+                        Text(vm.sessionRxText)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(palette.fg)
+                    }
+
+                    MagpiePill(palette: palette, horizontalPadding: 7) {
+                        Text("↑")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.faint)
+                        Text(vm.sessionTxText)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(palette.fg)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.vertical, 7)
+            .padding(.leading, 11)
+            .padding(.trailing, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var trafficDetailDrawer: some View {
+        let snap = vm.trafficSnapshot
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                segmentedSwitch(
+                    options: TrafficScope.allCases.map { ($0, $0.shortLabel) },
+                    selection: vm.trafficScope
+                ) { scope in
+                    vm.selectTrafficScope(scope)
+                }
+
+                Spacer(minLength: 6)
+
+                MagpiePill(
+                    palette: palette,
+                    interactive: true,
+                    height: 22,
+                    horizontalPadding: 8
+                ) {
+                    vm.onResetTraffic?(vm.trafficScope)
+                } content: {
+                    Text("清零\(vm.trafficScope.shortLabel)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(palette.muted)
+                }
+            }
+
+            HStack(spacing: 12) {
+                trafficMetricColumn(title: "今日", rx: snap.todayRx, tx: snap.todayTx)
+                trafficMetricColumn(title: "本月", rx: snap.monthRx, tx: snap.monthTx)
+            }
+        }
+        .padding(.top, 8)
+        .padding(.bottom, 9)
+        .padding(.leading, 38)
+        .padding(.trailing, 11)
+        .background(palette.card2)
+    }
+
+    private func trafficMetricColumn(title: String, rx: Int64, tx: Int64) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 10.5))
+                .foregroundColor(palette.muted)
+            Text("↓ \(PanelViewModel.formatBytes(rx)) · ↑ \(PanelViewModel.formatBytes(tx))")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundColor(palette.fg)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - View 2: SMS Inbox
@@ -997,29 +1453,39 @@ struct MagpiePanelView: View {
                                     message: message,
                                     isExpanded: vm.expandedSMSID == message.id,
                                     isCodeFlashing: vm.flashingCodeID == message.id,
+                                    privacyMode: vm.privacyModeEnabled,
+                                    displaySender: vm.displayPhone(message.sender),
                                     palette: palette,
                                     onToggleExpand: {
                                         withAnimation(.easeOut(duration: 0.14)) {
-                                            vm.expandedSMSID = (vm.expandedSMSID == message.id) ? nil : message.id
+                                            let opening = (vm.expandedSMSID != message.id)
+                                            vm.expandedSMSID = opening ? message.id : nil
+                                            if opening && message.code != nil {
+                                                vm.onMarkOTPRead?(message.id)
+                                            }
                                         }
                                     },
                                     onCopyCode: { code in
+                                        vm.onMarkOTPRead?(message.id)
                                         vm.copyToClipboard(
                                             code,
-                                            toastMessage: "验证码 \(code) 已复制",
+                                            toastMessage: vm.privacyModeEnabled ? "验证码已复制" : "验证码 \(code) 已复制",
                                             flashID: message.id
                                         )
                                     },
                                     onCopyFull: {
                                         vm.copyToClipboard(
                                             message.content,
-                                            toastMessage: "已复制来自 \(message.sender) 的短信"
+                                            toastMessage: vm.privacyModeEnabled ? "短信全文已复制" : "已复制来自 \(message.sender) 的短信"
                                         )
                                     },
                                     onReply: {
                                         withAnimation(.easeOut(duration: 0.15)) {
                                             vm.openReplyComposer(to: message.sender)
                                         }
+                                    },
+                                    onDelete: {
+                                        vm.onDeleteSMS?(message.id)
                                     }
                                 )
                             }
@@ -1036,6 +1502,11 @@ struct MagpiePanelView: View {
                     .foregroundColor(palette.muted)
                     .lineLimit(1)
                 Spacer()
+                if !vm.smsMessages.isEmpty {
+                    MagpieTextButton(title: "清空", palette: palette, fontSize: 11) {
+                        vm.onClearAllSMS?()
+                    }
+                }
             }
             .padding(.horizontal, 4)
         }
@@ -1108,12 +1579,12 @@ struct MagpiePanelView: View {
                 }
             } else {
                 SMSPhoneNumberButton(
-                    phoneNumber: vm.phoneNumber,
+                    phoneNumber: vm.phoneNumber.map(vm.displayPhone),
                     moduleDetected: vm.moduleDetected,
-                    simInserted: vm.simInserted,
+                    simInserted: vm.simInserted && !vm.privacyModeEnabled,
                     palette: palette
                 ) {
-                    guard vm.moduleDetected && vm.simInserted else { return }
+                    guard vm.moduleDetected && vm.simInserted && !vm.privacyModeEnabled else { return }
                     vm.phoneNumberDraft = vm.phoneNumber ?? ""
                     withAnimation(.easeOut(duration: 0.14)) {
                         vm.isEditingPhoneNumber = true
@@ -1262,124 +1733,332 @@ struct MagpiePanelView: View {
     // MARK: - View 3: Inline Settings
 
     private var settingsView: some View {
-        MagpieCard(palette: palette) {
-            // Row 1: Status bar icon mode
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text("状态栏图标")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(palette.fg)
-                    Text("切换经典图标或 Duo 三合一图标")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(palette.muted)
+        ScrollView {
+            VStack(spacing: 8) {
+                // Group 1: General & Appearance
+                MagpieCard(palette: palette) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("状态栏图标")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(palette.fg)
+                            Text("经典图标或 Duo 三合一")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(palette.muted)
+                        }
+                        Spacer(minLength: 8)
+                        segmentedSwitch(
+                            options: [(false, "经典"), (true, "Duo")],
+                            selection: vm.duoEnabled
+                        ) { newValue in
+                            vm.duoEnabled = newValue
+                            vm.onSetDuoEnabled?(newValue)
+                            vm.showToast(newValue ? "状态栏已切换为 Duo 三合一图标" : "状态栏已切换为经典图标")
+                        }
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 11)
+
+                    MagpieDivider(palette: palette)
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("界面外观")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(palette.fg)
+                            Text("跟随系统或浅色/深色")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(palette.muted)
+                        }
+                        Spacer(minLength: 8)
+                        segmentedSwitch(
+                            options: PanelAppearance.allCases.map { ($0, $0.label) },
+                            selection: vm.appearance
+                        ) { newValue in
+                            vm.appearance = newValue
+                            vm.onSetAppearance?(newValue)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 11)
+
+                    MagpieDivider(palette: palette)
+
+                    settingsToggleRow(
+                        title: "登录时自动启动",
+                        subtitle: "开机后静默驻留菜单栏",
+                        isOn: vm.launchAtLogin
+                    ) { next in
+                        vm.launchAtLogin = next
+                        vm.onSetLaunchAtLogin?(next)
+                    }
+
+                    MagpieDivider(palette: palette)
+
+                    settingsToggleRow(
+                        title: "演示隐私模式",
+                        subtitle: "隐藏号码、短信、验证码与卡标识",
+                        isOn: vm.privacyModeEnabled
+                    ) { next in
+                        vm.privacyModeEnabled = next
+                        vm.onSetPrivacyMode?(next)
+                    }
                 }
-                Spacer(minLength: 8)
-                segmentedSwitch(
-                    options: [(false, "经典"), (true, "Duo")],
-                    selection: vm.duoEnabled
-                ) { newValue in
-                    vm.duoEnabled = newValue
-                    vm.onSetDuoEnabled?(newValue)
-                    vm.showToast(newValue ? "状态栏已切换为 Duo 三合一图标" : "状态栏已切换为经典图标")
+
+                // Group 2: SMS & Notifications
+                MagpieCard(palette: palette) {
+                    settingsToggleRow(
+                        title: "后台新短信通知",
+                        subtitle: "收到短信弹系统横幅并可一键复制验证码",
+                        isOn: vm.smsNotificationsEnabled
+                    ) { next in
+                        vm.smsNotificationsEnabled = next
+                        vm.onSetSMSNotificationsEnabled?(next)
+                    }
+
+                    MagpieDivider(palette: palette)
+
+                    settingsToggleRow(
+                        title: "验证码 30 分钟自动删除",
+                        subtitle: "复制或展开验证码短信 30 分钟后自动清理",
+                        isOn: vm.autoDeleteReadOTPs
+                    ) { next in
+                        vm.autoDeleteReadOTPs = next
+                        vm.onSetAutoDeleteReadOTPs?(next)
+                    }
+                }
+
+                // Group 3: Per-App 4G Split Routing (Clash Verge Incremental Merge YAML)
+                splitRoutingSettingsCard
+
+                // Group 4: Module, SIM Info & Updates
+                MagpieCard(palette: palette) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("4G 模块与 SIM 状态")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(palette.fg)
+                            Text(vm.moduleDetected ? "QDC507 · \(vm.simPinStatus.displayText)" : "未检测到 USB 4G 模块")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(vm.simPinStatus == .simPinRequired ? palette.amber : palette.muted)
+                        }
+                        Spacer(minLength: 8)
+                        Text(vm.moduleDetected ? "直连中" : "待机")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(vm.moduleDetected ? palette.green : palette.muted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(vm.moduleDetected ? palette.greenSoft : palette.segTrack))
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 11)
+
+                    if vm.moduleDetected {
+                        MagpieDivider(palette: palette)
+                        simIdentifierRow(label: "IMEI", rawValue: vm.currentIMEI)
+                        MagpieDivider(palette: palette)
+                        simIdentifierRow(label: "IMSI", rawValue: vm.currentIMSI)
+                        MagpieDivider(palette: palette)
+                        simIdentifierRow(label: "ICCID", rawValue: vm.currentICCID)
+                    }
+
+                    MagpieDivider(palette: palette)
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("定位权限（Wi-Fi 列表）")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(palette.fg)
+                            Text(vm.locationPermissionSummary)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(palette.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        MagpiePill(palette: palette, interactive: true) {
+                            vm.onOpenLocationSettings?()
+                        } content: {
+                            Text("隐私设置…")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(palette.fg)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 11)
+
+                    MagpieDivider(palette: palette)
+
+                    updateSettingsRow
                 }
             }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 11)
+        }
+        .frame(maxHeight: 420)
+    }
 
-            MagpieDivider(palette: palette)
-
-            // Row 2: Appearance
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text("界面外观")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(palette.fg)
-                    Text("跟随系统或手动指定浅色/深色")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(palette.muted)
-                }
-                Spacer(minLength: 8)
-                segmentedSwitch(
-                    options: PanelAppearance.allCases.map { ($0, $0.label) },
-                    selection: vm.appearance
-                ) { newValue in
-                    vm.appearance = newValue
-                    vm.onSetAppearance?(newValue)
-                }
+    private var splitRoutingSettingsCard: some View {
+        let s = vm.splitRoutingSummary
+        let statusLine: String = {
+            var parts: [String] = []
+            if vm.socksProxyEnabled {
+                parts.append("代理已开启")
             }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 11)
-
-            MagpieDivider(palette: palette)
-
-            // Row 3: Native USB AT Modem Engine
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text("4G 模块直连引擎")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(palette.fg)
-                    Text("原生 IOKit USB · \(vm.moduleDetected ? "已连接" : "未检测到模块")")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(palette.muted)
-                }
-                Spacer(minLength: 8)
-                Text(vm.moduleDetected ? "直连中" : "待机")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(vm.moduleDetected ? palette.green : palette.muted)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(vm.moduleDetected ? palette.greenSoft : palette.segTrack))
+            if s.totalConfigured > 0 {
+                parts.append("4G \(s.cellularCount) · Wi-Fi \(s.wifiCount)")
             }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 11)
-
-            MagpieDivider(palette: palette)
-
-            // Row 4: Sleep/Wake Recovery
+            return parts.isEmpty ? "默认 / 4G / Wi-Fi" : parts.joined(separator: " · ")
+        }()
+        return MagpieCard(palette: palette) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text("睡眠唤醒自动恢复")
+                    Text("双网代理与 App 分流")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(palette.fg)
-                    Text("休眠释放 USB，唤醒自动重枚举")
+                    Text(statusLine)
                         .font(.system(size: 11.5))
-                        .foregroundColor(palette.muted)
-                }
-                Spacer(minLength: 8)
-                Text("已启用")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(palette.green)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(palette.greenSoft))
-            }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 11)
-
-            MagpieDivider(palette: palette)
-
-            // Row 5: Location Permission
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text("定位权限（Wi-Fi 列表）")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(palette.fg)
-                    Text(vm.locationPermissionSummary)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(palette.muted)
+                        .foregroundColor((vm.socksProxyEnabled || s.totalConfigured > 0) ? palette.accent : palette.muted)
                         .lineLimit(1)
                 }
+
                 Spacer(minLength: 8)
+
                 MagpiePill(palette: palette, interactive: true) {
-                    vm.onOpenLocationSettings?()
+                    vm.onOpenSplitRoutingWindow?()
                 } content: {
-                    Text("隐私设置…")
+                    Text("打开配置…")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(palette.accent)
+                }
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 11)
+        }
+    }
+
+    private func settingsToggleRow(
+        title: String,
+        subtitle: String,
+        isOn: Bool,
+        onToggle: @escaping (Bool) -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(palette.fg)
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(palette.muted)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            segmentedSwitch(
+                options: [(false, "关"), (true, "开")],
+                selection: isOn,
+                onSelect: onToggle
+            )
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 11)
+    }
+
+    private func simIdentifierRow(label: String, rawValue: String?) -> some View {
+        let display = vm.displayIdentifier(rawValue)
+        let canCopy = (rawValue?.isEmpty == false)
+        return Button {
+            guard let rawValue, !rawValue.isEmpty else { return }
+            vm.copyToClipboard(
+                rawValue,
+                toastMessage: vm.privacyModeEnabled ? "\(label) 已复制" : "已复制 \(label) \(rawValue)"
+            )
+        } label: {
+            HStack(spacing: 8) {
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(palette.muted)
+                    .frame(width: 46, alignment: .leading)
+                Text(display)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundColor(canCopy ? palette.fg : palette.faint)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 6)
+                if canCopy {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(palette.faint)
+                }
+            }
+            .padding(.vertical, 7)
+            .padding(.horizontal, 11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canCopy)
+        .help(canCopy ? "点击复制 \(label)" : "")
+    }
+
+    private var updateSettingsRow: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text("版本 v\(vm.appVersion)")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(palette.fg)
+                Text(updateStatusSubtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(updateStatusColor)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            switch vm.updateState {
+            case .checking:
+                MagpiePill(palette: palette) {
+                    ProgressView().controlSize(.mini)
+                    Text("检查中…")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(palette.muted)
+                }
+            case .updateAvailable(let version, let url, _):
+                MagpiePill(palette: palette, interactive: true) {
+                    vm.onOpenUpdateURL?(url)
+                } content: {
+                    Text("下载 v\(version)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(palette.accent)
+                }
+            default:
+                MagpiePill(palette: palette, interactive: true) {
+                    vm.onCheckForUpdates?()
+                } content: {
+                    Text("检查更新")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(palette.fg)
                 }
             }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 11)
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 11)
+    }
+
+    private var updateStatusSubtitle: String {
+        switch vm.updateState {
+        case .idle:
+            return "通过 GitHub Releases 检查更新"
+        case .checking:
+            return "正在连接 GitHub…"
+        case .upToDate:
+            return "当前已是最新版本"
+        case .updateAvailable(let version, _, _):
+            return "发现新版本 v\(version) 可用"
+        case .failed(let msg):
+            return msg
+        }
+    }
+
+    private var updateStatusColor: Color {
+        switch vm.updateState {
+        case .updateAvailable: return palette.accent
+        case .failed: return palette.amber
+        default: return palette.muted
         }
     }
 
@@ -1536,11 +2215,14 @@ private struct SMSMessageRow: View {
     let message: SMSMessage
     let isExpanded: Bool
     let isCodeFlashing: Bool
+    let privacyMode: Bool
+    let displaySender: String
     let palette: MagpiePalette
     let onToggleExpand: () -> Void
     let onCopyCode: (String) -> Void
     let onCopyFull: () -> Void
     let onReply: () -> Void
+    let onDelete: () -> Void
 
     @State private var isHovered = false
 
@@ -1551,7 +2233,7 @@ private struct SMSMessageRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(isOutgoing ? "发往 \(message.sender)" : message.sender)
+                Text(isOutgoing ? "发往 \(displaySender)" : displaySender)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(palette.fg)
                     .lineLimit(1)
@@ -1572,9 +2254,9 @@ private struct SMSMessageRow: View {
                     .foregroundColor(palette.muted)
             }
 
-            Text(message.content)
+            Text(privacyMode ? "内容已隐藏（演示隐私模式）" : message.content)
                 .font(.system(size: 12))
-                .foregroundColor(palette.fg2)
+                .foregroundColor(privacyMode ? palette.muted : palette.fg2)
                 .lineSpacing(2)
                 .lineLimit(isExpanded ? nil : 2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1585,7 +2267,7 @@ private struct SMSMessageRow: View {
                         onCopyCode(code)
                     } label: {
                         HStack(spacing: 5) {
-                            Text("验证码 \(code)")
+                            Text(privacyMode ? "验证码 ••••••" : "验证码 \(code)")
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 10, weight: .medium))
@@ -1613,6 +2295,7 @@ private struct SMSMessageRow: View {
                             MagpieTextButton(title: "回复", palette: palette, fontSize: 11, action: onReply)
                         }
                         MagpieTextButton(title: "复制全文", palette: palette, fontSize: 11, action: onCopyFull)
+                        MagpieTextButton(title: "删除", palette: palette, fontSize: 11, action: onDelete)
                     } else {
                         Text("点击展开")
                             .font(.system(size: 10.5))
@@ -1627,6 +2310,7 @@ private struct SMSMessageRow: View {
                         MagpieTextButton(title: "回复", palette: palette, fontSize: 11, action: onReply)
                     }
                     MagpieTextButton(title: "复制全文", palette: palette, fontSize: 11, action: onCopyFull)
+                    MagpieTextButton(title: "删除", palette: palette, fontSize: 11, action: onDelete)
                 }
             }
         }

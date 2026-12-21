@@ -9,9 +9,9 @@
     <key>CFBundleIdentifier</key>
     <string>dev.zeyaosiyu.netxd</string>
     <key>CFBundleVersion</key>
-    <string>1.1.1</string>
+    <string>2.0.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.1</string>
+    <string>2.0.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -26,5 +26,16 @@
     <string>用于扫描附近的 Wi-Fi 网络并在菜单栏中提供网络选择。</string>
     <key>NSLocationUsageDescription</key>
     <string>用于扫描附近的 Wi-Fi 网络并在菜单栏中提供网络选择。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>api.cellocation.com</key>
+            <dict>
+                <key>NSExceptionAllowsInsecureHTTPLoads</key>
+                <true/>
+            </dict>
+        </dict>
+    </dict>
 </dict>
 </plist>

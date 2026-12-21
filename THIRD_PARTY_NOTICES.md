@@ -1,17 +1,13 @@
 # Third-Party Notices
 
-## DJOneHub
+As of NetXD 2.0.0, `NetXD.app` distributions are built purely from native Swift/C source code and **no longer bundle DJOneHub or libusb**.
 
-NetXD distributions include DJOneHub for macOS by ZenGeekLabs.
+## Historical Reference: DJOneHub (NetXD 1.x)
+
+Earlier 1.x distributions of NetXD bundled DJOneHub for macOS by ZenGeekLabs:
 
 - Project: https://github.com/ZenGeekLabs/DJOneHub
 - License: PolyForm Noncommercial License 1.0.0
-- License file: `Vendor/DJOneHub/LICENSE`
+- Required Notice: Copyright iniwex5 (https://github.com/iniwex5/vohive)
 
-DJOneHub is licensed separately from NetXD and may only be used for permitted
-noncommercial purposes under its license.
-
-Required Notice: Copyright iniwex5 (https://github.com/iniwex5/vohive)
-
-DJOneHub's own third-party notices and libusb license are preserved under
-`Vendor/DJOneHub/THIRD_PARTY_NOTICES.md` and `Vendor/DJOneHub/licenses/`.
+If `Vendor/DJOneHub/` is still present in a local source checkout, its original license files (`Vendor/DJOneHub/LICENSE`, `Vendor/DJOneHub/THIRD_PARTY_NOTICES.md`, `Vendor/DJOneHub/licenses/`) remain subject to their respective upstream licenses and are excluded from `NetXD.app` build outputs.

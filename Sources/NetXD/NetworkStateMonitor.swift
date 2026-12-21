@@ -40,12 +40,21 @@ struct NetworkSnapshot: Equatable {
 
 struct CellularRecoveryState {
     let interfaceName: String?
+    let hasInterface: Bool
     let isActive: Bool
     let hasIPv4Address: Bool
     let isDefaultRoute: Bool
 
+    var isLinkHealthy: Bool {
+        hasInterface && isActive && hasIPv4Address
+    }
+
     var isRecovered: Bool {
-        isActive && hasIPv4Address && isDefaultRoute
+        isLinkHealthy && isDefaultRoute
+    }
+
+    func isSatisfied(requireDefaultRoute: Bool) -> Bool {
+        requireDefaultRoute ? isRecovered : isLinkHealthy
     }
 }
 
@@ -161,10 +170,12 @@ final class NetworkStateMonitor {
                 ?? preferredInterface
                 ?? candidates.sorted().first
             let link = selected.flatMap { states[$0] }
+            let hasInterface = link != nil
             let isActive = selected.map { self.isLinkActiveLocked($0) } == true &&
                 link?.isActive == true
             let result = CellularRecoveryState(
                 interfaceName: selected,
+                hasInterface: hasInterface,
                 isActive: isActive,
                 hasIPv4Address: link?.hasIPv4Address ?? false,
                 isDefaultRoute: selected != nil && selected == primary

@@ -38,6 +38,14 @@ struct PanelToast: Equatable {
     let isWarning: Bool
 }
 
+enum CellLocationState: Equatable {
+    case idle
+    case locating
+    case ready(CellLocationResult)
+    case notFound
+    case failed(String)
+}
+
 @MainActor
 final class PanelViewModel: ObservableObject {
     // Navigation & transient UI
@@ -45,10 +53,17 @@ final class PanelViewModel: ObservableObject {
     @Published var inSettings: Bool = false
     @Published var isWiFiPickerOpen: Bool = false
     @Published var isLTEDrawerExpanded: Bool = false
+    @Published var isTrafficExpanded: Bool = false
+    @Published var isAppTrafficExpanded: Bool = false
 
     // Preferences
     @Published var duoEnabled: Bool
     @Published var appearance: PanelAppearance
+    @Published var smsNotificationsEnabled: Bool
+    @Published var autoDeleteReadOTPs: Bool
+    @Published var launchAtLogin: Bool
+    @Published var privacyModeEnabled: Bool
+    @Published var trafficScope: TrafficScope = .today
 
     // Network & Speed
     @Published var activeNetwork: ActiveNetwork = .offline
@@ -58,6 +73,20 @@ final class PanelViewModel: ObservableObject {
     @Published var downloadRateText: String = "--"
     @Published var uploadRateText: String = "--"
     @Published var isCalculatingSpeed: Bool = false
+    @Published var topAppTraffic: [AppTrafficItem] = []
+
+    // 4G + Wi-Fi SOCKS5 Proxy & Per-App Split Routing (Clash Merge YAML)
+    @Published var socksProxyEnabled: Bool
+    @Published var socksProxyPort: UInt16
+    @Published var socksProxyPortDraft: String = "1080"
+    @Published var isEditingProxyPort: Bool = false
+    @Published var socksProxyState: SOCKSProxyState = .stopped
+    @Published var splitRoutingSummary = SplitRoutingSummary(
+        cellularCount: 0,
+        wifiCount: 0,
+        cellularProcesses: [],
+        wifiProcesses: []
+    )
 
     // Wi-Fi
     @Published var wifiState: WiFiAccessState = .idle
@@ -77,17 +106,34 @@ final class PanelViewModel: ObservableObject {
     @Published var signalDBM: Int?
     @Published var signalDots: Int = 0
     @Published var simInserted: Bool = false
+    @Published var simPinStatus: SIMPinStatus = .notInserted
+    @Published var currentIMEI: String?
+    @Published var currentIMSI: String?
     @Published var currentICCID: String?
+    @Published var simPinDraft: String = ""
+    @Published var isUnlockingSIMPin: Bool = false
+    @Published var simPinError: String?
     @Published var phoneNumber: String?
     @Published var isEditingPhoneNumber: Bool = false
     @Published var phoneNumberDraft: String = ""
     @Published var usbMode: Int?
     @Published var usbModeDescription: String = "--"
+    @Published var trafficSnapshot = TrafficSnapshot(
+        sessionRx: 0, sessionTx: 0,
+        todayRx: 0, todayTx: 0,
+        monthRx: 0, monthTx: 0
+    )
     @Published var sessionRxText: String = "--"
     @Published var sessionTxText: String = "--"
     @Published var isRefreshing: Bool = false
     @Published var isRebootingModule: Bool = false
     @Published var isSwitchingECM: Bool = false
+    @Published var isRecoveringCellularLink: Bool = false
+    @Published var cellLocationState: CellLocationState = .idle
+
+    // App Version & Updates
+    @Published var appVersion: String = "1.1.1"
+    @Published var updateState: UpdateCheckState = .idle
 
     // SMS
     @Published var smsMessages: [SMSMessage] = []
@@ -118,11 +164,29 @@ final class PanelViewModel: ObservableObject {
     var onOpenLocationSettings: (() -> Void)?
     var onRebootModule: (() -> Void)?
     var onSwitchToECM: (() -> Void)?
+    var onRecoverCellularLink: (() -> Void)?
+    var onLocateCell: ((Bool) -> Void)?
+    var onOpenLocationInMaps: (() -> Void)?
     var onSetDuoEnabled: ((Bool) -> Void)?
     var onSetAppearance: ((PanelAppearance) -> Void)?
+    var onSetSMSNotificationsEnabled: ((Bool) -> Void)?
+    var onSetAutoDeleteReadOTPs: ((Bool) -> Void)?
+    var onSetLaunchAtLogin: ((Bool) -> Void)?
+    var onSetPrivacyMode: ((Bool) -> Void)?
     var onFetchSMS: (() -> Void)?
     var onPullSMS: (() -> Void)?
     var onSendSMS: ((String, String) -> Void)?
+    var onDeleteSMS: ((String) -> Void)?
+    var onClearAllSMS: (() -> Void)?
+    var onMarkOTPRead: ((String) -> Void)?
+    var onUnlockSIMPin: ((String) -> Void)?
+    var onResetTraffic: ((TrafficScope) -> Void)?
+    var onToggleAppTraffic: ((Bool) -> Void)?
+    var onToggleSOCKSProxy: ((Bool) -> Void)?
+    var onSaveSOCKSProxyPort: ((String) -> Void)?
+    var onOpenSplitRoutingWindow: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    var onOpenUpdateURL: ((URL) -> Void)?
     var onSaveCustomPhoneNumber: ((String) -> Void)?
     var onTabChanged: ((PanelTab) -> Void)?
     var onQuit: (() -> Void)?
@@ -130,9 +194,61 @@ final class PanelViewModel: ObservableObject {
     private var toastTask: DispatchWorkItem?
     private var lastKnownSMSCount: Int?
 
-    init(duoEnabled: Bool, appearance: PanelAppearance) {
+    init(
+        duoEnabled: Bool,
+        appearance: PanelAppearance,
+        smsNotificationsEnabled: Bool,
+        autoDeleteReadOTPs: Bool,
+        launchAtLogin: Bool,
+        privacyModeEnabled: Bool,
+        socksProxyEnabled: Bool,
+        socksProxyPort: UInt16,
+        appVersion: String
+    ) {
         self.duoEnabled = duoEnabled
         self.appearance = appearance
+        self.smsNotificationsEnabled = smsNotificationsEnabled
+        self.autoDeleteReadOTPs = autoDeleteReadOTPs
+        self.launchAtLogin = launchAtLogin
+        self.privacyModeEnabled = privacyModeEnabled
+        self.socksProxyEnabled = socksProxyEnabled
+        self.socksProxyPort = socksProxyPort
+        self.socksProxyPortDraft = String(socksProxyPort)
+        self.appVersion = appVersion
+    }
+
+    // MARK: - Privacy Masking & Traffic Helpers
+
+    func applyTrafficSnapshot(_ snapshot: TrafficSnapshot) {
+        trafficSnapshot = snapshot
+        let active = snapshot.bytes(for: trafficScope)
+        sessionRxText = Self.formatBytes(active.rx)
+        sessionTxText = Self.formatBytes(active.tx)
+    }
+
+    func selectTrafficScope(_ scope: TrafficScope) {
+        trafficScope = scope
+        let active = trafficSnapshot.bytes(for: scope)
+        sessionRxText = Self.formatBytes(active.rx)
+        sessionTxText = Self.formatBytes(active.tx)
+    }
+
+    func displayPhone(_ raw: String) -> String {
+        guard privacyModeEnabled else { return raw }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6 else { return "••••" }
+        let prefixCount = trimmed.hasPrefix("+") ? 4 : 3
+        let suffixCount = min(4, max(2, trimmed.count - prefixCount - 2))
+        let start = trimmed.prefix(prefixCount)
+        let end = trimmed.suffix(suffixCount)
+        return "\(start)****\(end)"
+    }
+
+    func displayIdentifier(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "--" }
+        guard privacyModeEnabled else { return raw }
+        guard raw.count >= 8 else { return "••••••••" }
+        return "\(raw.prefix(4))••••\(raw.suffix(4))"
     }
 
     // MARK: - Derived Properties
@@ -140,6 +256,14 @@ final class PanelViewModel: ObservableObject {
     var isOnline: Bool {
         if case .offline = activeNetwork { return false }
         return true
+    }
+
+    var isCellularLinkStalled: Bool {
+        moduleDetected && (usbMode == nil || usbMode == 1) && !hasCellularLink
+    }
+
+    var wifiSOCKSProxyPort: UInt16 {
+        socksProxyPort < 65535 ? (socksProxyPort + 1) : (socksProxyPort - 1)
     }
 
     var currentWiFiSSID: String? {
@@ -286,15 +410,16 @@ final class PanelViewModel: ObservableObject {
     }
 
     var smsTelemetryLine: String {
-        guard let status = smsStatus else {
-            return moduleDetected ? "自动轮询 8s · ME 自动清理" : "模块未连接 · 显示本地缓存"
-        }
         if !moduleDetected {
             return "模块未连接 · 显示本地缓存"
         }
-        let poll = status.polling ? "自动轮询 \(status.pollIntervalSeconds)s" : "自动轮询已关闭"
-        let cleanup = status.autoCleanupME ? " · ME 自动清理" : ""
-        return "\(poll)\(cleanup)"
+        var parts = [smsNotificationsEnabled ? "后台通知已开启" : "仅前台同步"]
+        if autoDeleteReadOTPs {
+            parts.append("验证码 30 分钟自动清理")
+        } else {
+            parts.append("ME 自动清理")
+        }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: - State Updates
@@ -331,12 +456,11 @@ final class PanelViewModel: ObservableObject {
             return lhs.timestamp > rhs.timestamp
         }
 
-        if let previous = lastKnownSMSCount, sorted.count > previous {
-            let diff = sorted.count - previous
+        if !snapshot.newIncomingMessages.isEmpty {
             if activeTab != .sms {
                 hasUnreadSMS = true
             }
-            showToast("收到 \(diff) 条新短信")
+            showToast("收到 \(snapshot.newIncomingMessages.count) 条新短信")
         }
         lastKnownSMSCount = sorted.count
         smsMessages = sorted
@@ -390,6 +514,8 @@ final class PanelViewModel: ObservableObject {
         passwordError = nil
         wifiSearchText = ""
         isEditingPhoneNumber = false
+        isEditingProxyPort = false
+        isAppTrafficExpanded = false
         isSMSSearchOpen = false
         smsSearchText = ""
         isComposerOpen = false

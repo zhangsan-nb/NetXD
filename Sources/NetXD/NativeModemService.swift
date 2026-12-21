@@ -2,6 +2,24 @@ import Darwin
 import Foundation
 import USBResetSupport
 
+enum SIMPinStatus: Equatable {
+    case ready
+    case simPinRequired
+    case simPukRequired
+    case notInserted
+    case unknown(String)
+
+    var displayText: String {
+        switch self {
+        case .ready: return "已就绪"
+        case .simPinRequired: return "需要 SIM PIN 解锁"
+        case .simPukRequired: return "需要 PUK 码解锁"
+        case .notInserted: return "未插入 SIM 卡"
+        case .unknown(let raw): return raw.isEmpty ? "未知" : raw
+        }
+    }
+}
+
 struct ModemSnapshot {
     let moduleDetected: Bool
     let operatorName: String
@@ -9,6 +27,9 @@ struct ModemSnapshot {
     let signalDBM: Int?
     let registration: String
     let simInserted: Bool
+    let simPinStatus: SIMPinStatus
+    let imei: String?
+    let imsi: String?
     let iccid: String?
     let phoneNumber: String?
     let usbMode: Int?
@@ -198,6 +219,17 @@ struct SMSStatus: Equatable {
 struct SMSSnapshot: Equatable {
     let messages: [SMSMessage]
     let status: SMSStatus?
+    let newIncomingMessages: [SMSMessage]
+
+    init(
+        messages: [SMSMessage],
+        status: SMSStatus?,
+        newIncomingMessages: [SMSMessage] = []
+    ) {
+        self.messages = messages
+        self.status = status
+        self.newIncomingMessages = newIncomingMessages
+    }
 }
 
 /// Pure native macOS IOKit USB AT modem service for DJI 1st-gen 4G (2ca3:4006 / EG25-G).
@@ -207,9 +239,17 @@ final class NativeModemService {
 
     private struct SessionStaticInfo {
         let simReady: Bool
+        let simPinStatus: SIMPinStatus
+        let imei: String?
+        let imsi: String?
         let iccid: String?
         let phoneNumber: String?
         let usbMode: Int?
+    }
+
+    private struct SMSMetaStore: Codable {
+        var deletedIDs: [String] = []
+        var otpReadAt: [String: TimeInterval] = [:]
     }
 
     private let queue = DispatchQueue(label: "dev.zeyaosiyu.NetXD.native-modem", qos: .userInitiated)
@@ -224,18 +264,28 @@ final class NativeModemService {
     // Session traffic baseline tracked directly via macOS getifaddrs on the 4G interface.
     private var trafficBaseline: (iface: String, rx: UInt64, tx: UInt64)?
 
-    // Cached SMS persisted to Application Support so messages survive unplugging.
+    // Cached SMS & deletion/OTP-read metadata persisted to Application Support.
     private var cachedMessages: [SMSMessage] = []
+    private var smsMeta = SMSMetaStore()
+    private var deletedIDSet: Set<String> = []
     private let cacheURL: URL = {
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/NetXD", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("sms_cache.json")
     }()
+    private let metaURL: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/NetXD", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("sms_meta.json")
+    }()
 
     init() {
         self.handle = netxd_modem_create()
-        self.cachedMessages = Self.loadCache(from: cacheURL)
+        self.smsMeta = Self.loadMeta(from: metaURL)
+        self.deletedIDSet = Set(smsMeta.deletedIDs)
+        self.cachedMessages = Self.loadCache(from: cacheURL).filter { !deletedIDSet.contains($0.id) }
     }
 
     deinit {
@@ -326,12 +376,179 @@ final class NativeModemService {
         }
     }
 
-    func fetchSMS(userTriggered: Bool = false, completion: @escaping (SMSSnapshot) -> Void) {
+    func fetchServingCell(completion: @escaping (ServingCellInfo?, String?) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
-            let snapshot = self.readSMSSync(userTriggered: userTriggered)
+            guard self.ensureOpen(bypassBusyCooldown: true) else {
+                let err = self.lastErrorString()
+                DispatchQueue.main.async {
+                    completion(nil, err.isEmpty ? "未检测到 4G 模块" : err)
+                }
+                return
+            }
+            guard let resp = self.sendAT("AT+QENG=\"servingcell\"", timeoutMs: 2500) else {
+                let err = self.lastErrorString()
+                DispatchQueue.main.async {
+                    completion(nil, err.isEmpty ? "读取基站信息失败" : err)
+                }
+                return
+            }
+            let info = Self.parseServingCell(resp)
+            DispatchQueue.main.async {
+                if let info {
+                    completion(info, nil)
+                } else {
+                    completion(nil, "模块尚未驻留有效基站")
+                }
+            }
+        }
+    }
+
+    func fetchSMS(
+        userTriggered: Bool = false,
+        autoDeleteReadOTPs: Bool = false,
+        completion: @escaping (SMSSnapshot) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let snapshot = self.readSMSSync(
+                userTriggered: userTriggered,
+                autoDeleteReadOTPs: autoDeleteReadOTPs
+            )
             DispatchQueue.main.async {
                 completion(snapshot)
+            }
+        }
+    }
+
+    func deleteSMS(id: String, completion: @escaping (SMSSnapshot) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.recordDeletedIDsLocked([id])
+            self.cachedMessages.removeAll { $0.id == id }
+            self.smsMeta.otpReadAt.removeValue(forKey: id)
+            Self.saveCache(self.cachedMessages, to: self.cacheURL)
+            Self.saveMeta(self.smsMeta, to: self.metaURL)
+
+            // Best-effort cleanup of read ME slots on the modem if already open.
+            if let handle = self.handle, netxd_modem_is_open(handle) != 0 {
+                _ = self.sendAT("AT+CMGD=1,1", timeoutMs: 1500)
+            }
+
+            let snapshot = SMSSnapshot(
+                messages: self.cachedMessages,
+                status: SMSStatus(
+                    count: self.cachedMessages.count,
+                    polling: true,
+                    pollIntervalSeconds: 8,
+                    autoCleanupME: true,
+                    lastPollError: nil
+                )
+            )
+            DispatchQueue.main.async {
+                completion(snapshot)
+            }
+        }
+    }
+
+    func clearAllSMS(completion: @escaping (SMSSnapshot) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.recordDeletedIDsLocked(self.cachedMessages.map(\.id))
+            self.cachedMessages.removeAll()
+            self.smsMeta.otpReadAt.removeAll()
+            Self.saveCache(self.cachedMessages, to: self.cacheURL)
+            Self.saveMeta(self.smsMeta, to: self.metaURL)
+
+            if let handle = self.handle, netxd_modem_is_open(handle) != 0 {
+                _ = self.sendAT("AT+CMGD=1,1", timeoutMs: 2000)
+            }
+
+            let snapshot = SMSSnapshot(
+                messages: [],
+                status: SMSStatus(
+                    count: 0,
+                    polling: true,
+                    pollIntervalSeconds: 8,
+                    autoCleanupME: true,
+                    lastPollError: nil
+                )
+            )
+            DispatchQueue.main.async {
+                completion(snapshot)
+            }
+        }
+    }
+
+    func markOTPRead(id: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.smsMeta.otpReadAt[id] == nil else { return }
+            self.smsMeta.otpReadAt[id] = Date().timeIntervalSince1970
+            Self.saveMeta(self.smsMeta, to: self.metaURL)
+        }
+    }
+
+    func purgeExpiredReadOTPs(
+        autoDeleteEnabled: Bool,
+        completion: @escaping (SMSSnapshot) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if autoDeleteEnabled {
+                _ = self.purgeExpiredOTPsLocked()
+            }
+            let snapshot = SMSSnapshot(
+                messages: self.cachedMessages,
+                status: SMSStatus(
+                    count: self.cachedMessages.count,
+                    polling: true,
+                    pollIntervalSeconds: 8,
+                    autoCleanupME: true,
+                    lastPollError: nil
+                )
+            )
+            DispatchQueue.main.async {
+                completion(snapshot)
+            }
+        }
+    }
+
+    func unlockSIMPIN(
+        _ pin: String,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        let cleaned = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (4 ... 8).contains(cleaned.count), cleaned.allSatisfy({ $0 >= "0" && $0 <= "9" }) else {
+            DispatchQueue.main.async {
+                completion(false, "请输入 4–8 位数字 PIN 码")
+            }
+            return
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.ensureOpen(bypassBusyCooldown: true) else {
+                let err = self.lastErrorString()
+                DispatchQueue.main.async {
+                    completion(false, err.isEmpty ? "未检测到 4G 模块" : err)
+                }
+                return
+            }
+            guard let resp = self.sendAT("AT+CPIN=\"\(cleaned)\"", timeoutMs: 3000) else {
+                DispatchQueue.main.async {
+                    completion(false, "发送 SIM PIN 指令失败")
+                }
+                return
+            }
+            self.staticCache = nil
+            if Self.isOK(resp) {
+                DispatchQueue.main.async {
+                    completion(true, "SIM 卡 PIN 已解锁")
+                }
+            } else {
+                DispatchQueue.main.async {
+                    completion(false, "PIN 码错误或解锁被拒绝")
+                }
             }
         }
     }
@@ -397,6 +614,25 @@ final class NativeModemService {
             self.closeSessionLocked()
             DispatchQueue.main.async {
                 completion(true, "已切换为 ECM 上网模式，模块正在重启…")
+            }
+        }
+    }
+
+    func fetchUSBModeForRecovery(completion: @escaping (Int?) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let cached = self.staticCache?.usbMode {
+                DispatchQueue.main.async { completion(cached) }
+                return
+            }
+            guard self.ensureOpen(bypassBusyCooldown: true) else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let resp = self.sendAT("AT+QCFG=\"usbnet\"", timeoutMs: 1500) ?? ""
+            let mode = Self.parseUSBNetMode(resp)
+            DispatchQueue.main.async {
+                completion(mode)
             }
         }
     }
@@ -489,6 +725,9 @@ final class NativeModemService {
                 signalDBM: nil,
                 registration: "--",
                 simInserted: false,
+                simPinStatus: .notInserted,
+                imei: nil,
+                imsi: nil,
                 iccid: nil,
                 phoneNumber: nil,
                 usbMode: nil,
@@ -498,17 +737,30 @@ final class NativeModemService {
             )
         }
 
-        // Reuse session-scoped static properties (CPIN / ICCID / CNUM / usbnet)
+        // Reuse session-scoped static properties (CPIN / IMEI / IMSI / ICCID / CNUM / usbnet)
         // unless SIM wasn't ready yet or user explicitly hit Refresh (⌘R).
         let staticInfo: SessionStaticInfo
         if !forceFullRefresh, let cached = staticCache, cached.simReady {
             staticInfo = cached
         } else {
             let cpinResp = sendAT("AT+CPIN?", timeoutMs: 1500) ?? ""
-            let simReady = cpinResp.uppercased().contains("+CPIN: READY")
+            let simPinStatus = Self.parseCPINStatus(cpinResp)
+            let simReady = (simPinStatus == .ready)
 
+            var imei: String?
+            if let gsnResp = sendAT("AT+GSN", timeoutMs: 1500) {
+                imei = Self.parseNumericIdentifier(gsnResp, minLen: 14, maxLen: 17)
+            }
+            if imei == nil, let cgsnResp = sendAT("AT+CGSN", timeoutMs: 1500) {
+                imei = Self.parseNumericIdentifier(cgsnResp, minLen: 14, maxLen: 17)
+            }
+
+            var imsi: String?
             var iccid: String?
             if simReady {
+                if let cimiResp = sendAT("AT+CIMI", timeoutMs: 1500) {
+                    imsi = Self.parseNumericIdentifier(cimiResp, minLen: 14, maxLen: 16)
+                }
                 if let qccidResp = sendAT("AT+QCCID", timeoutMs: 1500) {
                     iccid = Self.parseICCID(qccidResp)
                 }
@@ -525,6 +777,9 @@ final class NativeModemService {
 
             let fresh = SessionStaticInfo(
                 simReady: simReady,
+                simPinStatus: simPinStatus,
+                imei: imei,
+                imsi: imsi,
                 iccid: iccid,
                 phoneNumber: phoneNumber,
                 usbMode: usbMode
@@ -565,7 +820,10 @@ final class NativeModemService {
             networkMode: tech ?? (staticInfo.simReady ? "LTE" : "--"),
             signalDBM: signalDBM,
             registration: registration,
-            simInserted: staticInfo.simReady,
+            simInserted: staticInfo.simReady || staticInfo.simPinStatus == .simPinRequired || staticInfo.simPinStatus == .simPukRequired,
+            simPinStatus: staticInfo.simPinStatus,
+            imei: staticInfo.imei,
+            imsi: staticInfo.imsi,
             iccid: staticInfo.iccid,
             phoneNumber: staticInfo.phoneNumber,
             usbMode: staticInfo.usbMode,
@@ -586,7 +844,11 @@ final class NativeModemService {
         return nil
     }
 
-    private func readSMSSync(userTriggered: Bool) -> SMSSnapshot {
+    private func readSMSSync(userTriggered: Bool, autoDeleteReadOTPs: Bool) -> SMSSnapshot {
+        if autoDeleteReadOTPs {
+            _ = purgeExpiredOTPsLocked()
+        }
+
         guard ensureOpen(bypassBusyCooldown: userTriggered) else {
             return SMSSnapshot(
                 messages: cachedMessages,
@@ -619,11 +881,15 @@ final class NativeModemService {
         let storedPDUs = Self.parseCMGL(cmglResp)
         let decoded = NativeSMSPDUDecoder.decodeBatch(storedPDUs)
 
-        // Merge with persisted cache (deduplicated by message ID)
+        let existingIDs = Set(cachedMessages.map(\.id))
         var byID: [String: SMSMessage] = Dictionary(
             uniqueKeysWithValues: cachedMessages.map { ($0.id, $0) }
         )
-        for msg in decoded {
+        var newIncoming: [SMSMessage] = []
+        for msg in decoded where !deletedIDSet.contains(msg.id) {
+            if !existingIDs.contains(msg.id) && msg.isOutgoing != true {
+                newIncoming.append(msg)
+            }
             byID[msg.id] = msg
         }
         let merged = byID.values.sorted { lhs, rhs in
@@ -657,8 +923,51 @@ final class NativeModemService {
                 pollIntervalSeconds: 8,
                 autoCleanupME: true,
                 lastPollError: nil
-            )
+            ),
+            newIncomingMessages: newIncoming
         )
+    }
+
+    private func recordDeletedIDsLocked(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        for id in ids where !deletedIDSet.contains(id) {
+            deletedIDSet.insert(id)
+            smsMeta.deletedIDs.append(id)
+            changed = true
+        }
+        if smsMeta.deletedIDs.count > 500 {
+            let trimmed = Array(smsMeta.deletedIDs.suffix(500))
+            smsMeta.deletedIDs = trimmed
+            deletedIDSet = Set(trimmed)
+            changed = true
+        }
+        if changed {
+            Self.saveMeta(smsMeta, to: metaURL)
+        }
+    }
+
+    @discardableResult
+    private func purgeExpiredOTPsLocked() -> Bool {
+        let cutoff = Date().timeIntervalSince1970 - 30 * 60
+        let expiredIDs = cachedMessages.compactMap { msg -> String? in
+            guard msg.code != nil,
+                  let readAt = smsMeta.otpReadAt[msg.id],
+                  readAt <= cutoff else {
+                return nil
+            }
+            return msg.id
+        }
+        guard !expiredIDs.isEmpty else { return false }
+        let expiredSet = Set(expiredIDs)
+        recordDeletedIDsLocked(expiredIDs)
+        cachedMessages.removeAll { expiredSet.contains($0.id) }
+        for id in expiredIDs {
+            smsMeta.otpReadAt.removeValue(forKey: id)
+        }
+        Self.saveCache(cachedMessages, to: cacheURL)
+        Self.saveMeta(smsMeta, to: metaURL)
+        return true
     }
 
     // MARK: - Native Local Interface Traffic Counter
@@ -710,6 +1019,54 @@ final class NativeModemService {
     private static func saveCache(_ messages: [SMSMessage], to url: URL) {
         guard let data = try? JSONEncoder().encode(messages) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    private static func loadMeta(from url: URL) -> SMSMetaStore {
+        guard let data = try? Data(contentsOf: url),
+              let meta = try? JSONDecoder().decode(SMSMetaStore.self, from: data) else {
+            return SMSMetaStore()
+        }
+        return meta
+    }
+
+    private static func saveMeta(_ meta: SMSMetaStore, to url: URL) {
+        guard let data = try? JSONEncoder().encode(meta) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private static func parseCPINStatus(_ response: String) -> SIMPinStatus {
+        let upper = response.uppercased()
+        if upper.contains("+CPIN: READY") {
+            return .ready
+        }
+        if upper.contains("SIM PIN") {
+            return .simPinRequired
+        }
+        if upper.contains("SIM PUK") {
+            return .simPukRequired
+        }
+        if upper.contains("NOT INSERTED") || upper.contains("CME ERROR: 10") || upper.contains("ERROR") {
+            return .notInserted
+        }
+        for line in normalizedLines(response) where line.uppercased().hasPrefix("+CPIN:") {
+            let val = String(line.dropFirst("+CPIN:".count)).trimmingCharacters(in: .whitespaces)
+            return .unknown(val)
+        }
+        return .notInserted
+    }
+
+    private static func parseNumericIdentifier(_ response: String, minLen: Int, maxLen: Int) -> String? {
+        for line in normalizedLines(response) {
+            let upper = line.uppercased()
+            if upper == "OK" || upper.hasPrefix("AT+") || upper.contains("ERROR") {
+                continue
+            }
+            let digits = line.filter { $0 >= "0" && $0 <= "9" }
+            if (minLen ... maxLen).contains(digits.count) {
+                return digits
+            }
+        }
+        return nil
     }
 
     // MARK: - AT Parsers
@@ -931,6 +1288,60 @@ final class NativeModemService {
         }
         let fields = splitCSV(line)
         return fields.last.flatMap { Int($0) }
+    }
+
+    static func parseServingCell(_ response: String) -> ServingCellInfo? {
+        for line in normalizedLines(response) where line.uppercased().hasPrefix("+QENG:") {
+            let body = String(line.dropFirst("+QENG:".count))
+            let fields = splitCSV(body).map { unquote($0) }
+            guard fields.count >= 7,
+                  fields[0].lowercased() == "servingcell" else {
+                continue
+            }
+
+            let rat = fields[2].uppercased()
+            switch rat {
+            case "LTE":
+                // +QENG: "servingcell","<state>","LTE","<is_tdd>",<mcc>,<mnc>,<cellid_hex>,<pcid>,<earfcn>,<band>,<ul_bw>,<dl_bw>,<tac_hex>,...
+                guard fields.count >= 13,
+                      let mcc = Int(fields[4]),
+                      let mnc = Int(fields[5]),
+                      let cellID = Int(fields[6], radix: 16),
+                      let tac = Int(fields[12], radix: 16),
+                      mcc > 0, cellID > 0, tac > 0 else {
+                    continue
+                }
+                return ServingCellInfo(radioType: "lte", mcc: mcc, mnc: mnc, tac: tac, cellID: cellID)
+
+            case "WCDMA", "TDSCDMA":
+                // +QENG: "servingcell","<state>","WCDMA",<mcc>,<mnc>,<lac_hex>,<cellid_hex>,...
+                guard fields.count >= 7,
+                      let mcc = Int(fields[3]),
+                      let mnc = Int(fields[4]),
+                      let lac = Int(fields[5], radix: 16),
+                      let cellID = Int(fields[6], radix: 16),
+                      mcc > 0, cellID > 0, lac > 0 else {
+                    continue
+                }
+                return ServingCellInfo(radioType: "wcdma", mcc: mcc, mnc: mnc, tac: lac, cellID: cellID)
+
+            case "GSM":
+                // +QENG: "servingcell","<state>","GSM",<mcc>,<mnc>,<lac_hex>,<cellid_hex>,...
+                guard fields.count >= 7,
+                      let mcc = Int(fields[3]),
+                      let mnc = Int(fields[4]),
+                      let lac = Int(fields[5], radix: 16),
+                      let cellID = Int(fields[6], radix: 16),
+                      mcc > 0, cellID > 0, lac > 0 else {
+                    continue
+                }
+                return ServingCellInfo(radioType: "gsm", mcc: mcc, mnc: mnc, tac: lac, cellID: cellID)
+
+            default:
+                continue
+            }
+        }
+        return nil
     }
 
     fileprivate struct StoredPDU {

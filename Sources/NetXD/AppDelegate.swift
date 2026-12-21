@@ -1,5 +1,7 @@
 import AppKit
+import CoreWLAN
 import OSLog
+import ServiceManagement
 import SwiftUI
 
 @MainActor
@@ -16,13 +18,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let networkMonitor = NetworkStateMonitor()
     private let routeSwitcher = NetworkRouteSwitcher()
     private let modemService = NativeModemService()
+    private let cellLocationService = CellLocationService()
+    private let trafficStatsStore = TrafficStatsStore()
+    private let smsNotificationManager = SMSNotificationManager()
+    private let updateCheckService = UpdateCheckService()
+    private let socksProxy = CellularSOCKS5Proxy()
+    private let wifiSocksProxy = CellularSOCKS5Proxy()
+    private let processTrafficMonitor = ProcessTrafficMonitor()
+    private let splitRoutingStore = AppSplitRoutingStore()
+    private var splitRoutingWindowController: SplitRoutingWindowController?
     private let usbResetter = USBDeviceResetter()
     private let wifiMenuController = WiFiMenuController()
     private let speedMonitor = NetworkSpeedMonitor()
 
+    private let activeCellularInterfaceLock = NSLock()
+    private var activeCellularInterfaceName: String?
+
     private static let duoKey = "duoIndicatorEnabled"
     private static let appearanceKey = "panelAppearance"
     private static let phoneByICCIDKey = "simPhoneNumberByICCID"
+    private static let smsNotificationsKey = "smsNotificationsEnabled"
+    private static let autoDeleteReadOTPsKey = "autoDeleteReadOTPs"
+    private static let privacyModeKey = "privacyModeEnabled"
+    private static let socksProxyEnabledKey = "socksProxyEnabled"
+    private static let socksProxyPortKey = "socksProxyPort"
     private static let popoverIdleReleaseDelay: TimeInterval = 15
 
     private var duoEnabled = UserDefaults.standard.bool(forKey: duoKey)
@@ -30,13 +49,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let raw = UserDefaults.standard.string(forKey: appearanceKey) ?? PanelAppearance.system.rawValue
         return PanelAppearance(rawValue: raw) ?? .system
     }()
+    private var smsNotificationsEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: smsNotificationsKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: smsNotificationsKey)
+    }()
+    private var autoDeleteReadOTPs = UserDefaults.standard.bool(forKey: autoDeleteReadOTPsKey)
+    private var privacyModeEnabled = UserDefaults.standard.bool(forKey: privacyModeKey)
+    private var socksProxyEnabled = UserDefaults.standard.bool(forKey: socksProxyEnabledKey)
+    private var socksProxyPort: UInt16 = {
+        let saved = UserDefaults.standard.integer(forKey: socksProxyPortKey)
+        if saved >= 1024 && saved <= 65535 {
+            return UInt16(saved)
+        }
+        return 1080
+    }()
+    private var socksProxyState: SOCKSProxyState = .stopped
 
     private lazy var panelVM: PanelViewModel = {
-        let vm = PanelViewModel(duoEnabled: duoEnabled, appearance: panelAppearance)
+        let vm = PanelViewModel(
+            duoEnabled: duoEnabled,
+            appearance: panelAppearance,
+            smsNotificationsEnabled: smsNotificationsEnabled,
+            autoDeleteReadOTPs: autoDeleteReadOTPs,
+            launchAtLogin: SMAppService.mainApp.status == .enabled,
+            privacyModeEnabled: privacyModeEnabled,
+            socksProxyEnabled: socksProxyEnabled,
+            socksProxyPort: socksProxyPort,
+            appVersion: updateCheckService.currentVersion
+        )
+        vm.socksProxyState = socksProxyState
         wireViewModel(vm)
         return vm
     }()
     private var hasCreatedViewModel = false
+    private var smsPollIntervalCurrent: Int = 0
 
     private let chargingArc = ChargingArcView()
     private var batteryObserver: MacBatteryObserver?
@@ -60,6 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var cellularWasActiveBeforeSleep = false
     private var cellularInterfaceBeforeSleep: String?
     private var wakeRecoveryID: UUID?
+    private var ecmHealthCheckWorkItem: DispatchWorkItem?
+    private var lastAutoRecoveryAt: Date?
+    private static let autoRecoveryCooldown: TimeInterval = 90
     private let recoveryLogger = Logger(
         subsystem: "dev.zeyaosiyu.NetXD",
         category: "WakeRecovery"
@@ -82,6 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         applyPopoverAppearance(panelAppearance)
 
         configureWiFiCallbacks()
+        configureSMSNotifications()
+        configureSOCKSProxyAndAppTraffic()
         applyStyle()
 
         modemService.onDevicePresenceChange = { [weak self] present in
@@ -98,6 +151,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         networkMonitor.start()
         observePowerEvents()
+
+        // Quietly check GitHub Releases at most once every 24h.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.runSilentUpdateCheckIfDue()
+        }
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
@@ -113,6 +171,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         stopCellularSignalTimer()
         stopSMSPollTimer()
         speedMonitor.stop()
+        processTrafficMonitor.stop()
+        socksProxy.stop()
+        wifiSocksProxy.stop()
+        splitRoutingWindowController?.close()
+        _ = trafficStatsStore.sample(interfaces: networkSnapshot.cellularInterfaces)
+        trafficStatsStore.flushNow()
         removePowerEventObservers()
         modemService.prepareForSleep()
         popover.contentViewController = nil
@@ -193,11 +257,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         vm.onSwitchToECM = { [weak self] in
             self?.switchModuleToECMFromUser()
         }
+        vm.onRecoverCellularLink = { [weak self] in
+            self?.recoverCellularLinkFromUser()
+        }
+        vm.onLocateCell = { [weak self] forceRefresh in
+            self?.locateCellFromUser(forceRefresh: forceRefresh)
+        }
+        vm.onOpenLocationInMaps = { [weak self] in
+            self?.openCellLocationInMaps()
+        }
         vm.onSetDuoEnabled = { [weak self] enabled in
             self?.setDuoEnabled(enabled)
         }
         vm.onSetAppearance = { [weak self] appearance in
             self?.setAppearance(appearance)
+        }
+        vm.onSetSMSNotificationsEnabled = { [weak self] enabled in
+            self?.setSMSNotificationsEnabled(enabled)
+        }
+        vm.onSetAutoDeleteReadOTPs = { [weak self] enabled in
+            self?.setAutoDeleteReadOTPs(enabled)
+        }
+        vm.onSetLaunchAtLogin = { [weak self] enabled in
+            self?.setLaunchAtLogin(enabled)
+        }
+        vm.onSetPrivacyMode = { [weak self] enabled in
+            self?.setPrivacyMode(enabled)
         }
         vm.onFetchSMS = { [weak self] in
             self?.fetchSMS(showLoading: false, userTriggered: false)
@@ -207,6 +292,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         vm.onSendSMS = { [weak self] recipient, body in
             self?.sendSMSFromUser(to: recipient, body: body)
+        }
+        vm.onDeleteSMS = { [weak self] id in
+            self?.deleteSMSFromUser(id: id)
+        }
+        vm.onClearAllSMS = { [weak self] in
+            self?.clearAllSMSFromUser()
+        }
+        vm.onMarkOTPRead = { [weak self] id in
+            self?.modemService.markOTPRead(id: id)
+        }
+        vm.onUnlockSIMPin = { [weak self] pin in
+            self?.unlockSIMPinFromUser(pin)
+        }
+        vm.onResetTraffic = { [weak self] scope in
+            self?.resetTrafficFromUser(scope: scope)
+        }
+        vm.onToggleAppTraffic = { [weak self] expanded in
+            self?.setAppTrafficExpanded(expanded)
+        }
+        vm.onToggleSOCKSProxy = { [weak self] enabled in
+            self?.setSOCKSProxyEnabled(enabled)
+        }
+        vm.onSaveSOCKSProxyPort = { [weak self] rawPort in
+            self?.saveSOCKSProxyPort(rawPort)
+        }
+        vm.onOpenSplitRoutingWindow = { [weak self] in
+            self?.openSplitRoutingWindow()
+        }
+        vm.onCheckForUpdates = { [weak self] in
+            self?.checkForUpdatesFromUser()
+        }
+        vm.onOpenUpdateURL = { [weak self] url in
+            self?.closePopover()
+            NSWorkspace.shared.open(url)
         }
         vm.onSaveCustomPhoneNumber = { [weak self] number in
             self?.saveCustomPhoneNumber(number)
@@ -276,16 +395,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         cancelPopoverTeardown()
         panelIsOpen = true
 
-        // 1. Sync cached network snapshot immediately (<0.1ms, zero main-thread I/O)
+        // 1. Sync cached network snapshot & traffic immediately (<0.1ms, zero main-thread I/O)
         panelVM.activeNetwork = networkSnapshot.activeNetwork
         panelVM.activeInterface = networkSnapshot.primaryInterface
         panelVM.hasCellularLink = networkSnapshot.hasActiveCellularLink
+        panelVM.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        panelVM.splitRoutingSummary = splitRoutingStore.currentSummary()
+        let traffic = trafficStatsStore.sample(interfaces: networkSnapshot.cellularInterfaces)
+        panelVM.applyTrafficSnapshot(traffic)
 
         // 2. Read current Wi-Fi SSID/RSSI/band with ZERO radio channel scan (<1ms)
         wifiMenuController.refreshCurrentConnectionOnly()
 
         // 3. Populate cached SMS count immediately (<0.1ms, zero AT commands on Network tab)
-        modemService.cachedSMSSnapshot { [weak self] cached in
+        modemService.purgeExpiredReadOTPs(autoDeleteEnabled: autoDeleteReadOTPs) { [weak self] cached in
             Task { @MainActor [weak self] in
                 guard let self, self.panelIsOpen else { return }
                 self.panelVM.applySMSSnapshot(cached)
@@ -314,7 +437,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         removeEventMonitors()
         speedMonitor.stop()
         speedMonitor.onUpdate = nil
-        stopSMSPollTimer()
+        processTrafficMonitor.stop()
+        updateSMSPollingTimer()
         if hasCreatedViewModel {
             panelVM.resetTransientUIOnClose()
         }
@@ -342,6 +466,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 if self.panelVM.isEditingPhoneNumber {
                     self.panelVM.isEditingPhoneNumber = false
+                    return nil
+                }
+                if self.panelVM.isEditingProxyPort {
+                    self.panelVM.isEditingProxyPort = false
                     return nil
                 }
                 if self.panelVM.isSMSSearchOpen {
@@ -384,6 +512,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if tab == .sms && usbModemPresent {
             fetchSMS(showLoading: panelVM.smsMessages.isEmpty, userTriggered: false)
         }
+        if tab != .network {
+            panelVM.isAppTrafficExpanded = false
+            processTrafficMonitor.stop()
+        }
         updateLiveSpeed()
         updateSMSPollingTimer()
     }
@@ -395,6 +527,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         usbModemPresent = present
 
         if !present {
+            ecmHealthCheckWorkItem?.cancel()
+            ecmHealthCheckWorkItem = nil
             stopCellularSignalTimer()
             cellularOperatorName = nil
             cellularStrength = nil
@@ -408,12 +542,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } else {
             networkMonitor.refreshNow(reloadInterfaces: true)
             updateSignalMonitoring()
+            if smsNotificationsEnabled {
+                smsNotificationManager.requestAuthorizationIfNeeded()
+            }
+            updateSMSPollingTimer()
+            scheduleECMHealthCheck(after: 5, reason: "usb_attach")
             if panelIsOpen {
                 refreshModemStatus(userTriggered: false)
                 if panelVM.activeTab == .sms {
                     fetchSMS(showLoading: false, userTriggered: false)
                 }
-                updateSMSPollingTimer()
             }
         }
     }
@@ -472,6 +610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         stopCellularSignalTimer()
         stopSMSPollTimer()
         speedMonitor.stop()
+        processTrafficMonitor.stop()
     }
 
     private func handleDisplayWake() {
@@ -479,14 +618,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         networkMonitor.setDisplayAsleep(false)
         refreshBattery()
         updateSignalMonitoring()
+        updateSMSPollingTimer()
+        if usbModemPresent {
+            scheduleECMHealthCheck(after: 4, reason: "display_wake")
+        }
         if panelIsOpen {
             updateLiveSpeed()
-            updateSMSPollingTimer()
         }
     }
 
     private func prepareForSleep() {
         wakeRecoveryID = nil
+        if hasCreatedViewModel { panelVM.isRecoveringCellularLink = false }
+        ecmHealthCheckWorkItem?.cancel()
+        ecmHealthCheckWorkItem = nil
         if case .cellular = state {
             cellularWasActiveBeforeSleep = true
             cellularInterfaceBeforeSleep = networkSnapshot.primaryInterface
@@ -495,8 +640,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             cellularInterfaceBeforeSleep = nil
         }
         speedMonitor.stop()
+        processTrafficMonitor.stop()
         stopCellularSignalTimer()
         stopSMSPollTimer()
+        _ = trafficStatsStore.sample(interfaces: networkSnapshot.cellularInterfaces)
+        trafficStatsStore.flushNow()
         if duoEnabled { render() }
         modemService.prepareForSleep()
     }
@@ -504,43 +652,161 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func recoverAfterWake() {
         displayAsleep = false
         networkMonitor.setDisplayAsleep(false)
-        let recoveryID = UUID()
-        wakeRecoveryID = recoveryID
         recoveryLogger.notice("wake_detected")
         networkMonitor.refreshAfterWake()
 
         let shouldRecoverCellular = cellularWasActiveBeforeSleep
         cellularWasActiveBeforeSleep = false
         if shouldRecoverCellular {
-            beginCellularRecovery(recoveryID: recoveryID)
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                guard let self else { return }
-                if self.usbModemPresent && self.panelIsOpen {
-                    self.refreshModemStatus(userTriggered: false)
-                }
-                if self.wakeRecoveryID == recoveryID {
-                    self.wakeRecoveryID = nil
-                }
-            }
+            startCellularRecovery(
+                requireDefaultRoute: true,
+                force: true,
+                reason: "sleep_wake_lte"
+            )
+        } else if usbModemPresent {
+            // Even when Wi-Fi was primary before sleep, AppleUserECM often stalls
+            // after wake with no BSD enX interface. Probe & self-heal in background.
+            scheduleECMHealthCheck(after: 4, reason: "sleep_wake_bg")
         }
 
         refreshBattery()
         updateSignalMonitoring()
+        updateSMSPollingTimer()
     }
 
-    private func beginCellularRecovery(recoveryID: UUID) {
+    private func scheduleECMHealthCheck(after delay: TimeInterval, reason: String) {
+        ecmHealthCheckWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.ecmHealthCheckWorkItem = nil
+                guard self.usbModemPresent, !self.displayAsleep, self.wakeRecoveryID == nil else {
+                    return
+                }
+                self.checkAndHealZombieECM(
+                    reason: reason,
+                    requireDefaultRoute: false,
+                    force: false
+                )
+            }
+        }
+        ecmHealthCheckWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func checkAndHealZombieECM(
+        reason: String,
+        requireDefaultRoute: Bool,
+        force: Bool
+    ) {
+        guard usbModemPresent else { return }
+        if !force, wakeRecoveryID != nil { return }
+        if !force,
+           let last = lastAutoRecoveryAt,
+           Date().timeIntervalSince(last) < Self.autoRecoveryCooldown {
+            recoveryLogger.info("ecm_health_skip_cooldown reason=\(reason, privacy: .public)")
+            return
+        }
+
+        networkMonitor.cellularRecoveryState(
+            preferredInterface: cellularInterfaceBeforeSleep
+        ) { [weak self] recoveryState in
+            Task { @MainActor [weak self] in
+                guard let self, self.usbModemPresent else { return }
+                if recoveryState.isSatisfied(requireDefaultRoute: requireDefaultRoute) {
+                    if self.panelIsOpen && reason == "sleep_wake_bg" {
+                        self.refreshModemStatus(userTriggered: false)
+                    }
+                    return
+                }
+
+                // Only auto-heal if the dongle is actually in ECM mode (1) or unknown.
+                self.modemService.fetchUSBModeForRecovery { [weak self] usbMode in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.usbModemPresent else { return }
+                        if let usbMode, usbMode != 1 {
+                            self.recoveryLogger.info(
+                                "ecm_health_skip_non_ecm mode=\(usbMode) reason=\(reason, privacy: .public)"
+                            )
+                            return
+                        }
+                        self.recoveryLogger.notice(
+                            "ecm_zombie_detected reason=\(reason, privacy: .public) has_iface=\(recoveryState.hasInterface) active=\(recoveryState.isActive) ipv4=\(recoveryState.hasIPv4Address)"
+                        )
+                        if self.panelIsOpen {
+                            self.panelVM.showToast("检测到 4G 网卡未就绪，正在自动恢复…", isWarning: true)
+                        }
+                        self.startCellularRecovery(
+                            requireDefaultRoute: requireDefaultRoute,
+                            force: force,
+                            reason: reason
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func recoverCellularLinkFromUser() {
+        guard usbModemPresent else {
+            panelVM.showToast("未检测到 4G 模块", isWarning: true)
+            return
+        }
+        panelVM.showToast("正在重置 USB 恢复 4G 网卡…", isWarning: true)
+        startCellularRecovery(
+            requireDefaultRoute: false,
+            force: true,
+            reason: "manual_recover"
+        )
+    }
+
+    private func setRecoveringCellularLink(_ recovering: Bool) {
+        if hasCreatedViewModel {
+            panelVM.isRecoveringCellularLink = recovering
+        }
+    }
+
+    private func startCellularRecovery(
+        requireDefaultRoute: Bool,
+        force: Bool,
+        reason: String
+    ) {
+        if !force && wakeRecoveryID != nil { return }
+        let recoveryID = UUID()
+        wakeRecoveryID = recoveryID
+        setRecoveringCellularLink(true)
+        recoveryLogger.notice(
+            "cellular_recovery_start reason=\(reason, privacy: .public) require_default=\(requireDefaultRoute)"
+        )
+        beginCellularRecovery(
+            recoveryID: recoveryID,
+            requireDefaultRoute: requireDefaultRoute
+        )
+    }
+
+    private func beginCellularRecovery(
+        recoveryID: UUID,
+        requireDefaultRoute: Bool
+    ) {
         networkMonitor.cellularRecoveryState(
             preferredInterface: cellularInterfaceBeforeSleep
         ) { [weak self] recoveryState in
             Task { @MainActor [weak self] in
                 guard let self, self.wakeRecoveryID == recoveryID else { return }
 
-                if recoveryState.isRecovered || recoveryState.isActive {
+                if recoveryState.isSatisfied(requireDefaultRoute: requireDefaultRoute) {
+                    self.wakeRecoveryID = nil
+                    self.setRecoveringCellularLink(false)
+                    self.networkMonitor.refreshNow(reloadInterfaces: true)
+                    return
+                }
+
+                if recoveryState.hasInterface && recoveryState.isActive {
                     self.waitForCellularRecovery(
                         recoveryID: recoveryID,
+                        requireDefaultRoute: requireDefaultRoute,
                         linkDeadline: .now() + 5,
-                        deadline: .now() + 20,
+                        deadline: .now() + 14,
                         didReboot: false
                     )
                     return
@@ -555,10 +821,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             "usb_reenumeration_result succeeded=\(succeeded) status=\(status)"
                         )
 
-                        let recoveryWindow = succeeded ? 25.0 : 20.0
-                        let fastFailureWindow = succeeded ? recoveryWindow : 5.0
+                        let recoveryWindow = succeeded ? 12.0 : 8.0
+                        let fastFailureWindow = succeeded ? recoveryWindow : 4.0
                         self.waitForCellularRecovery(
                             recoveryID: recoveryID,
+                            requireDefaultRoute: requireDefaultRoute,
                             linkDeadline: .now() + fastFailureWindow,
                             deadline: .now() + recoveryWindow,
                             didReboot: false
@@ -571,6 +838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func waitForCellularRecovery(
         recoveryID: UUID,
+        requireDefaultRoute: Bool,
         linkDeadline: DispatchTime,
         deadline: DispatchTime,
         didReboot: Bool
@@ -583,28 +851,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard let self, self.wakeRecoveryID == recoveryID else { return }
                 let interfaceName = recoveryState.interfaceName ?? "none"
                 self.recoveryLogger.info(
-                    "network_check interface=\(interfaceName, privacy: .public) active=\(recoveryState.isActive) ipv4=\(recoveryState.hasIPv4Address) default_route=\(recoveryState.isDefaultRoute)"
+                    "network_check interface=\(interfaceName, privacy: .public) has_iface=\(recoveryState.hasInterface) active=\(recoveryState.isActive) ipv4=\(recoveryState.hasIPv4Address) default_route=\(recoveryState.isDefaultRoute)"
                 )
 
-                if recoveryState.isRecovered {
+                if recoveryState.isSatisfied(requireDefaultRoute: requireDefaultRoute) {
                     self.recoveryLogger.notice(
                         "recovery_completed interface=\(interfaceName, privacy: .public) rebooted=\(didReboot)"
                     )
                     self.wakeRecoveryID = nil
-                    self.networkMonitor.refreshAfterWake()
+                    self.setRecoveringCellularLink(false)
+                    self.networkMonitor.refreshNow(reloadInterfaces: true)
                     self.updateSignalMonitoring()
                     if self.panelIsOpen {
                         self.refreshModemStatus(userTriggered: false)
+                        self.panelVM.showToast("4G 网卡已恢复（\(interfaceName)）")
                     }
                     return
                 }
 
                 let shouldKeepWaiting = .now() < deadline &&
-                    (didReboot || recoveryState.isActive || .now() < linkDeadline)
+                    (didReboot || (recoveryState.hasInterface && recoveryState.isActive) || .now() < linkDeadline)
                 if shouldKeepWaiting {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                         self?.waitForCellularRecovery(
                             recoveryID: recoveryID,
+                            requireDefaultRoute: requireDefaultRoute,
                             linkDeadline: linkDeadline,
                             deadline: deadline,
                             didReboot: didReboot
@@ -616,10 +887,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if didReboot {
                     self.recoveryLogger.error("recovery_timeout after_module_reboot")
                     self.wakeRecoveryID = nil
-                    self.networkMonitor.refreshAfterWake()
+                    self.setRecoveringCellularLink(false)
+                    self.networkMonitor.refreshNow(reloadInterfaces: true)
                     return
                 }
 
+                self.lastAutoRecoveryAt = Date()
                 self.recoveryLogger.notice("module_reboot_requested")
                 self.modemService.waitUntilAvailable(deadline: .now() + 10) { [weak self] available in
                     Task { @MainActor [weak self] in
@@ -627,6 +900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         guard available else {
                             self.recoveryLogger.error("recovery_timeout modem_unavailable")
                             self.wakeRecoveryID = nil
+                            self.setRecoveringCellularLink(false)
                             return
                         }
                         self.modemService.rebootModule { [weak self] succeeded in
@@ -635,8 +909,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                 self.recoveryLogger.notice("module_reboot_result succeeded=\(succeeded)")
                                 self.waitForCellularRecovery(
                                     recoveryID: recoveryID,
+                                    requireDefaultRoute: requireDefaultRoute,
                                     linkDeadline: .now(),
-                                    deadline: .now() + 40,
+                                    deadline: .now() + 35,
                                     didReboot: true
                                 )
                             }
@@ -662,6 +937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if hasCreatedViewModel { panelVM.appearance = appearance }
         UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey)
         applyPopoverAppearance(appearance)
+        splitRoutingWindowController?.syncState()
     }
 
     private func applyStyle() {
@@ -686,6 +962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func applyNetworkSnapshot(_ snapshot: NetworkSnapshot) {
         let oldState = networkSnapshot.activeNetwork
         networkSnapshot = snapshot
+        updateActiveCellularInterfaceForProxy(snapshot: snapshot)
         if snapshot.activeNetwork != .cellular {
             cellularOperatorName = nil
         }
@@ -703,6 +980,183 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    // MARK: - 4G + Wi-Fi SOCKS5 Proxy & On-Demand Process Traffic Monitor
+
+    private var wifiSocksProxyPort: UInt16 {
+        socksProxyPort < 65535 ? (socksProxyPort + 1) : (socksProxyPort - 1)
+    }
+
+    private func configureSOCKSProxyAndAppTraffic() {
+        socksProxy.interfaceProvider = { [weak self] in
+            guard let self else { return nil }
+            self.activeCellularInterfaceLock.lock()
+            defer { self.activeCellularInterfaceLock.unlock() }
+            return self.activeCellularInterfaceName
+        }
+        wifiSocksProxy.interfaceProvider = {
+            CWWiFiClient.shared().interface()?.interfaceName ?? "en0"
+        }
+        socksProxy.onStateChange = { [weak self] newState in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.socksProxyState = newState
+                if self.hasCreatedViewModel {
+                    self.panelVM.socksProxyState = newState
+                }
+                if case .failed(let msg) = newState {
+                    self.socksProxyEnabled = false
+                    UserDefaults.standard.set(false, forKey: Self.socksProxyEnabledKey)
+                    if self.hasCreatedViewModel {
+                        self.panelVM.socksProxyEnabled = false
+                        self.panelVM.showToast(msg, isWarning: true)
+                    }
+                    self.wifiSocksProxy.stop()
+                    self.splitRoutingWindowController?.showWindowToast(msg, isWarning: true)
+                }
+                self.splitRoutingWindowController?.syncState()
+            }
+        }
+        processTrafficMonitor.onUpdate = { [weak self] items in
+            Task { @MainActor [weak self] in
+                guard let self, self.panelIsOpen, self.hasCreatedViewModel, self.panelVM.isAppTrafficExpanded else {
+                    return
+                }
+                self.panelVM.topAppTraffic = items
+            }
+        }
+        if socksProxyEnabled {
+            socksProxy.start(port: socksProxyPort)
+            wifiSocksProxy.start(port: wifiSocksProxyPort)
+        }
+    }
+
+    private func updateActiveCellularInterfaceForProxy(snapshot: NetworkSnapshot) {
+        let candidate: String?
+        if snapshot.hasActiveCellularLink {
+            if let primary = snapshot.primaryInterface, snapshot.cellularInterfaces.contains(primary) {
+                candidate = primary
+            } else {
+                candidate = snapshot.cellularInterfaces.sorted().first
+            }
+        } else {
+            candidate = nil
+        }
+
+        activeCellularInterfaceLock.lock()
+        let changed = (activeCellularInterfaceName != candidate)
+        activeCellularInterfaceName = candidate
+        activeCellularInterfaceLock.unlock()
+
+        if changed {
+            socksProxy.refreshInterfaceStatus()
+        }
+    }
+
+    private func setSOCKSProxyEnabled(_ enabled: Bool) {
+        socksProxyEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.socksProxyEnabledKey)
+        if hasCreatedViewModel {
+            panelVM.socksProxyEnabled = enabled
+        }
+        if enabled {
+            socksProxy.start(port: socksProxyPort)
+            wifiSocksProxy.start(port: wifiSocksProxyPort)
+            let msg = "已开启代理（4G :\(socksProxyPort) · Wi-Fi :\(wifiSocksProxyPort)）"
+            if hasCreatedViewModel && panelIsOpen { panelVM.showToast(msg) }
+            splitRoutingWindowController?.showWindowToast(msg)
+        } else {
+            socksProxy.stop()
+            wifiSocksProxy.stop()
+            let msg = "已关闭本地双网代理"
+            if hasCreatedViewModel && panelIsOpen { panelVM.showToast(msg) }
+            splitRoutingWindowController?.showWindowToast(msg)
+        }
+        splitRoutingWindowController?.syncState()
+    }
+
+    private func saveSOCKSProxyPort(_ rawPort: String) {
+        let trimmed = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = Int(trimmed), parsed >= 1024, parsed <= 65534 else {
+            let msg = "请输入 1024–65534 之间的端口号"
+            if hasCreatedViewModel && panelIsOpen { panelVM.showToast(msg, isWarning: true) }
+            splitRoutingWindowController?.showWindowToast(msg, isWarning: true)
+            return
+        }
+        let port = UInt16(parsed)
+        socksProxyPort = port
+        UserDefaults.standard.set(Int(port), forKey: Self.socksProxyPortKey)
+        if hasCreatedViewModel {
+            panelVM.socksProxyPort = port
+            panelVM.socksProxyPortDraft = String(port)
+            panelVM.isEditingProxyPort = false
+        }
+        if socksProxyEnabled {
+            socksProxy.start(port: port)
+            wifiSocksProxy.start(port: wifiSocksProxyPort)
+            let msg = "代理端口已更新（4G :\(port) · Wi-Fi :\(wifiSocksProxyPort)）"
+            if hasCreatedViewModel && panelIsOpen { panelVM.showToast(msg) }
+            splitRoutingWindowController?.showWindowToast(msg)
+        } else {
+            let msg = "代理端口已保存为 :\(port)"
+            if hasCreatedViewModel && panelIsOpen { panelVM.showToast(msg) }
+            splitRoutingWindowController?.showWindowToast(msg)
+        }
+        splitRoutingWindowController?.syncState()
+    }
+
+    private func setAppTrafficExpanded(_ expanded: Bool) {
+        if hasCreatedViewModel {
+            panelVM.isAppTrafficExpanded = expanded
+        }
+        if expanded && panelIsOpen && !displayAsleep {
+            processTrafficMonitor.start()
+        } else {
+            processTrafficMonitor.stop()
+        }
+    }
+
+    private func openSplitRoutingWindow() {
+        closePopover()
+        if splitRoutingWindowController == nil {
+            splitRoutingWindowController = SplitRoutingWindowController(
+                store: splitRoutingStore,
+                getProxySnapshot: { [weak self] in
+                    guard let self else {
+                        return SplitRoutingWindowController.ProxySnapshot(
+                            enabled: false,
+                            state: .stopped,
+                            cellularPort: 1080,
+                            wifiPort: 1081,
+                            wifiInterfaceName: "en0"
+                        )
+                    }
+                    let wifiIface = CWWiFiClient.shared().interface()?.interfaceName ?? "en0"
+                    return SplitRoutingWindowController.ProxySnapshot(
+                        enabled: self.socksProxyEnabled,
+                        state: self.socksProxyState,
+                        cellularPort: self.socksProxyPort,
+                        wifiPort: self.wifiSocksProxyPort,
+                        wifiInterfaceName: wifiIface
+                    )
+                },
+                getAppearance: { [weak self] in
+                    self?.panelAppearance ?? .system
+                },
+                onToggleProxy: { [weak self] enabled in
+                    self?.setSOCKSProxyEnabled(enabled)
+                },
+                onSavePort: { [weak self] rawPort in
+                    self?.saveSOCKSProxyPort(rawPort)
+                },
+                onSummaryChanged: { [weak self] summary in
+                    guard let self, self.hasCreatedViewModel else { return }
+                    self.panelVM.splitRoutingSummary = summary
+                }
+            )
+        }
+        splitRoutingWindowController?.show()
+    }
+
     private func switchNetworkRoute(to target: NetworkRouteTarget) {
         if case .wifi = state, target == .wifi { return }
         if case .cellular = state, target == .cellular { return }
@@ -716,7 +1170,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 switch outcome {
                 case .switched(let switchedTarget):
                     let label = (switchedTarget == .wifi) ? "Wi-Fi" : "DJI 4G (LTE)"
-                    self.panelVM.showToast("已切换到 \(label)")
+                    if switchedTarget == .cellular && self.usbModemPresent && !self.networkSnapshot.hasActiveCellularLink {
+                        self.panelVM.showToast("4G 网卡未就绪，正在自动恢复…", isWarning: true)
+                        self.checkAndHealZombieECM(
+                            reason: "route_switch",
+                            requireDefaultRoute: true,
+                            force: true
+                        )
+                    } else {
+                        self.panelVM.showToast("已切换到 \(label)")
+                    }
                     self.networkMonitor.refreshNow(reloadInterfaces: true)
                     for delay in [0.5, 1.5] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -729,6 +1192,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         self.panelVM.isWiFiPickerOpen = true
                         self.wifiMenuController.refresh()
                         self.panelVM.showToast("Wi-Fi 已是最高优先级，请先连接 Wi-Fi", isWarning: true)
+                    } else if self.usbModemPresent && !self.networkSnapshot.hasActiveCellularLink {
+                        self.panelVM.showToast("检测到 4G 网卡僵死，正在自动恢复…", isWarning: true)
+                        self.checkAndHealZombieECM(
+                            reason: "route_switch_already_active",
+                            requireDefaultRoute: true,
+                            force: true
+                        )
                     } else {
                         self.panelVM.showToast("4G 已是最高优先级，请确认模块处于上网模式", isWarning: true)
                     }
@@ -829,6 +1299,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     receivedBytesPerSec: received,
                     transmittedBytesPerSec: transmitted
                 )
+                if !self.networkSnapshot.cellularInterfaces.isEmpty {
+                    let traffic = self.trafficStatsStore.sample(interfaces: self.networkSnapshot.cellularInterfaces)
+                    self.panelVM.applyTrafficSnapshot(traffic)
+                }
             }
         }
         speedMonitor.start(interfaceName: interfaceName)
@@ -864,6 +1338,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         if duoEnabled && batteryObserver == nil { refreshBattery() }
+        if !networkSnapshot.cellularInterfaces.isEmpty {
+            let traffic = trafficStatsStore.sample(interfaces: networkSnapshot.cellularInterfaces)
+            if panelIsOpen && hasCreatedViewModel {
+                panelVM.applyTrafficSnapshot(traffic)
+            }
+        }
         modemService.fetchCellularSignal { [weak self] dbm in
             Task { @MainActor [weak self] in
                 guard let self, self.cellularSignalTimer != nil else { return }
@@ -907,14 +1387,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func refreshModemStatus(userTriggered: Bool) {
+    private func refreshModemStatus(userTriggered: Bool, forceFull: Bool = false) {
         if userTriggered && panelIsOpen {
             panelVM.isRefreshing = true
         }
         let cellularIfaces = networkSnapshot.cellularInterfaces
         modemService.fetchSnapshot(
             cellularInterfaces: cellularIfaces,
-            forceFullRefresh: userTriggered
+            forceFullRefresh: userTriggered || forceFull
         ) { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -972,18 +1452,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panelVM.signalDBM = snapshot.signalDBM
         panelVM.signalDots = Self.signalDotCount(from: snapshot.signalDBM)
         panelVM.simInserted = snapshot.simInserted
+        panelVM.simPinStatus = snapshot.simPinStatus
+        panelVM.currentIMEI = snapshot.imei
+        panelVM.currentIMSI = snapshot.imsi
         panelVM.currentICCID = snapshot.iccid
         panelVM.phoneNumber = snapshot.phoneNumber ?? savedPhoneNumber(for: snapshot.iccid)
         panelVM.usbMode = snapshot.usbMode
         panelVM.usbModeDescription = modeDescription(snapshot.usbMode, simInserted: snapshot.simInserted)
 
-        if let received = snapshot.receivedBytes, let transmitted = snapshot.transmittedBytes {
-            panelVM.sessionRxText = PanelViewModel.formatBytes(received)
-            panelVM.sessionTxText = PanelViewModel.formatBytes(transmitted)
-        } else {
-            panelVM.sessionRxText = "--"
-            panelVM.sessionTxText = "--"
-        }
+        let traffic = trafficStatsStore.sample(interfaces: networkSnapshot.cellularInterfaces)
+        panelVM.applyTrafficSnapshot(traffic)
     }
 
     private func clearModemViewState(errorMessage: String?) {
@@ -997,23 +1475,293 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panelVM.signalDBM = nil
         panelVM.signalDots = 0
         panelVM.simInserted = false
+        panelVM.simPinStatus = .notInserted
+        panelVM.currentIMEI = nil
+        panelVM.currentIMSI = nil
         panelVM.currentICCID = nil
+        panelVM.simPinDraft = ""
+        panelVM.simPinError = nil
         panelVM.phoneNumber = nil
         panelVM.usbMode = nil
         panelVM.usbModeDescription = "--"
-        panelVM.sessionRxText = "--"
-        panelVM.sessionTxText = "--"
+        panelVM.applyTrafficSnapshot(trafficStatsStore.currentSnapshot())
+        panelVM.isRecoveringCellularLink = false
+        panelVM.cellLocationState = .idle
+    }
+
+    private func locateCellFromUser(forceRefresh: Bool) {
+        guard hasCreatedViewModel else { return }
+        if case .locating = panelVM.cellLocationState {
+            return
+        }
+        panelVM.cellLocationState = .locating
+
+        modemService.fetchServingCell { [weak self] cellInfo, errorMessage in
+            Task { @MainActor [weak self] in
+                guard let self, self.hasCreatedViewModel else { return }
+                guard let cellInfo else {
+                    let msg = errorMessage ?? "读取基站信息失败"
+                    self.panelVM.cellLocationState = .failed(msg)
+                    self.panelVM.showToast(msg, isWarning: true)
+                    return
+                }
+
+                self.cellLocationService.lookup(cell: cellInfo, forceRefresh: forceRefresh) { [weak self] outcome in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.hasCreatedViewModel else { return }
+                        switch outcome {
+                        case .found(let result):
+                            self.panelVM.cellLocationState = .ready(result)
+                            if self.panelIsOpen {
+                                self.panelVM.showToast("基站定位成功 · \(result.source.badgeText)")
+                            }
+                        case .notFound:
+                            self.panelVM.cellLocationState = .notFound
+                            if self.panelIsOpen {
+                                self.panelVM.showToast("免费基站库暂未收录当前基站", isWarning: true)
+                            }
+                        case .failed(let msg):
+                            self.panelVM.cellLocationState = .failed(msg)
+                            if self.panelIsOpen {
+                                self.panelVM.showToast("基站定位失败：\(msg)", isWarning: true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func openCellLocationInMaps() {
+        guard hasCreatedViewModel,
+              case .ready(let result) = panelVM.cellLocationState else {
+            return
+        }
+        let encodedQuery = result.address.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "4G"
+        let urlString = String(
+            format: "maps://?ll=%.6f,%.6f&q=%@",
+            result.latitude,
+            result.longitude,
+            encodedQuery
+        )
+        if let url = URL(string: urlString) {
+            closePopover()
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func configureSMSNotifications() {
+        smsNotificationManager.configureIfAvailable()
+        smsNotificationManager.onCopiedOTPFromNotification = { [weak self] code, msgID in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !msgID.isEmpty {
+                    self.modemService.markOTPRead(id: msgID)
+                }
+                if self.hasCreatedViewModel && self.panelIsOpen {
+                    self.panelVM.showToast(self.privacyModeEnabled ? "验证码已复制" : "验证码 \(code) 已复制")
+                }
+            }
+        }
+        smsNotificationManager.onOpenSMSFromNotification = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.popover.isShown {
+                    self.openPopover()
+                }
+                self.panelVM.inSettings = false
+                self.panelVM.selectTab(.sms)
+            }
+        }
+    }
+
+    private func setSMSNotificationsEnabled(_ enabled: Bool) {
+        smsNotificationsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.smsNotificationsKey)
+        if hasCreatedViewModel {
+            panelVM.smsNotificationsEnabled = enabled
+        }
+        if enabled {
+            smsNotificationManager.requestAuthorizationIfNeeded { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self, self.hasCreatedViewModel else { return }
+                    if !granted {
+                        self.panelVM.showToast("请在系统设置中允许 NetXD 发送通知", isWarning: true)
+                    } else {
+                        self.panelVM.showToast("已开启后台新短信系统通知")
+                    }
+                }
+            }
+        } else if hasCreatedViewModel {
+            panelVM.showToast("已关闭后台新短信系统通知")
+        }
+        updateSMSPollingTimer()
+    }
+
+    private func setAutoDeleteReadOTPs(_ enabled: Bool) {
+        autoDeleteReadOTPs = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoDeleteReadOTPsKey)
+        if hasCreatedViewModel {
+            panelVM.autoDeleteReadOTPs = enabled
+            panelVM.showToast(enabled ? "已开启验证码已读 30 分钟自动清理" : "已关闭验证码自动清理")
+        }
+        if enabled {
+            modemService.purgeExpiredReadOTPs(autoDeleteEnabled: true) { [weak self] snapshot in
+                Task { @MainActor [weak self] in
+                    guard let self, self.hasCreatedViewModel else { return }
+                    self.panelVM.applySMSSnapshot(snapshot)
+                }
+            }
+        }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            let actual = (SMAppService.mainApp.status == .enabled)
+            if hasCreatedViewModel {
+                panelVM.launchAtLogin = actual
+                if enabled && !actual {
+                    panelVM.showToast("请在「系统设置 → 登录项」中确认允许 NetXD", isWarning: true)
+                } else {
+                    panelVM.showToast(actual ? "已开启登录时自动启动" : "已关闭登录时自动启动")
+                }
+            }
+        } catch {
+            if hasCreatedViewModel {
+                panelVM.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                panelVM.showToast("设置开机自启失败，请先将 App 移入“应用程序”", isWarning: true)
+            }
+        }
+    }
+
+    private func setPrivacyMode(_ enabled: Bool) {
+        privacyModeEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.privacyModeKey)
+        if hasCreatedViewModel {
+            panelVM.privacyModeEnabled = enabled
+            panelVM.showToast(enabled ? "已开启演示隐私模式（敏感信息已打码）" : "已关闭演示隐私模式")
+        }
+    }
+
+    private func deleteSMSFromUser(id: String) {
+        modemService.deleteSMS(id: id) { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self, self.hasCreatedViewModel else { return }
+                if self.panelVM.expandedSMSID == id {
+                    self.panelVM.expandedSMSID = nil
+                }
+                self.panelVM.applySMSSnapshot(snapshot)
+                self.panelVM.showToast("已删除该短信")
+            }
+        }
+    }
+
+    private func clearAllSMSFromUser() {
+        modemService.clearAllSMS { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self, self.hasCreatedViewModel else { return }
+                self.panelVM.expandedSMSID = nil
+                self.panelVM.applySMSSnapshot(snapshot)
+                self.panelVM.showToast("已清空本地短信缓存")
+            }
+        }
+    }
+
+    private func unlockSIMPinFromUser(_ pin: String) {
+        guard hasCreatedViewModel, !panelVM.isUnlockingSIMPin else { return }
+        panelVM.simPinError = nil
+        panelVM.isUnlockingSIMPin = true
+        modemService.unlockSIMPIN(pin) { [weak self] succeeded, message in
+            Task { @MainActor [weak self] in
+                guard let self, self.hasCreatedViewModel else { return }
+                self.panelVM.isUnlockingSIMPin = false
+                if succeeded {
+                    self.panelVM.simPinDraft = ""
+                    self.panelVM.simPinError = nil
+                    self.panelVM.showToast(message)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                        self?.refreshModemStatus(userTriggered: false, forceFull: true)
+                    }
+                } else {
+                    self.panelVM.simPinError = message
+                    self.panelVM.showToast(message, isWarning: true)
+                }
+            }
+        }
+    }
+
+    private func resetTrafficFromUser(scope: TrafficScope) {
+        let updated = trafficStatsStore.resetCounters(scope: scope)
+        if hasCreatedViewModel {
+            panelVM.applyTrafficSnapshot(updated)
+            panelVM.showToast("已清零\(scope.title)统计")
+        }
+    }
+
+    private func checkForUpdatesFromUser() {
+        guard hasCreatedViewModel else { return }
+        if case .checking = panelVM.updateState { return }
+        panelVM.updateState = .checking
+        updateCheckService.checkForUpdates { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self, self.hasCreatedViewModel else { return }
+                self.panelVM.updateState = state
+                switch state {
+                case .upToDate(let v):
+                    self.panelVM.showToast("当前已是最新版本 v\(v)")
+                case .updateAvailable(let v, _, _):
+                    self.panelVM.showToast("发现新版本 v\(v)")
+                case .failed(let msg):
+                    self.panelVM.showToast("检查更新失败：\(msg)", isWarning: true)
+                case .idle, .checking:
+                    break
+                }
+            }
+        }
+    }
+
+    private func runSilentUpdateCheckIfDue() {
+        updateCheckService.checkSilentlyIfDue { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .updateAvailable = state, self.hasCreatedViewModel {
+                    self.panelVM.updateState = state
+                }
+            }
+        }
     }
 
     private func fetchSMS(showLoading: Bool, userTriggered: Bool) {
         if showLoading && panelIsOpen {
             panelVM.isLoadingSMS = true
         }
-        modemService.fetchSMS(userTriggered: userTriggered) { [weak self] snapshot in
+        modemService.fetchSMS(
+            userTriggered: userTriggered,
+            autoDeleteReadOTPs: autoDeleteReadOTPs
+        ) { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                guard let self, self.panelIsOpen else { return }
-                self.panelVM.isLoadingSMS = false
-                self.panelVM.applySMSSnapshot(snapshot)
+                guard let self else { return }
+                if self.smsNotificationsEnabled && !snapshot.newIncomingMessages.isEmpty {
+                    for msg in snapshot.newIncomingMessages {
+                        self.smsNotificationManager.postIncomingSMS(
+                            msg,
+                            privacyMode: self.privacyModeEnabled
+                        )
+                    }
+                }
+                if self.panelIsOpen && self.hasCreatedViewModel {
+                    self.panelVM.isLoadingSMS = false
+                    self.panelVM.applySMSSnapshot(snapshot)
+                } else if !snapshot.newIncomingMessages.isEmpty && self.hasCreatedViewModel {
+                    self.panelVM.hasUnreadSMS = true
+                    self.panelVM.smsMessages = snapshot.messages
+                    self.panelVM.smsStatus = snapshot.status
+                }
             }
         }
     }
@@ -1021,7 +1769,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func pullSMSFromModule() {
         guard !panelVM.isPullingSMS else { return }
         panelVM.isPullingSMS = true
-        modemService.fetchSMS(userTriggered: true) { [weak self] snapshot in
+        modemService.fetchSMS(
+            userTriggered: true,
+            autoDeleteReadOTPs: autoDeleteReadOTPs
+        ) { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.panelVM.isPullingSMS = false
@@ -1092,13 +1843,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updateSMSPollingTimer() {
-        guard panelIsOpen, !displayAsleep, usbModemPresent, panelVM.activeTab == .sms else {
+        guard usbModemPresent, !displayAsleep else {
             stopSMSPollTimer()
             return
         }
-        guard smsPollTimer == nil else { return }
+        let targetInterval: Int
+        if panelIsOpen && hasCreatedViewModel && panelVM.activeTab == .sms {
+            targetInterval = 8
+        } else if smsNotificationsEnabled {
+            targetInterval = 25
+        } else {
+            stopSMSPollTimer()
+            return
+        }
+
+        if smsPollTimer != nil && smsPollIntervalCurrent == targetInterval {
+            return
+        }
+        stopSMSPollTimer()
+        smsPollIntervalCurrent = targetInterval
+
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 8, repeating: 8, leeway: .seconds(2))
+        let leeway: DispatchTimeInterval = targetInterval <= 8 ? .seconds(2) : .seconds(5)
+        timer.schedule(
+            deadline: .now() + .seconds(targetInterval),
+            repeating: .seconds(targetInterval),
+            leeway: leeway
+        )
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
                 self?.fetchSMS(showLoading: false, userTriggered: false)
@@ -1112,6 +1883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         smsPollTimer?.setEventHandler {}
         smsPollTimer?.cancel()
         smsPollTimer = nil
+        smsPollIntervalCurrent = 0
     }
 
     private func rebootModuleFromUser() {
